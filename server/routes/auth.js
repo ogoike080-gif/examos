@@ -2,7 +2,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { v4: uuidv4 } = require('uuid');
 const { getDB } = require('../models/db');
-const { generateToken, authenticate, startSession, checkOrBindDevice } = require('../middleware/auth');
+const { generateToken, authenticate, startSession, checkOrBindDevice, logSecurityEvent } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -129,16 +129,39 @@ router.post('/login', async (req, res) => {
           });
         }
 
+        // Per-account brute-force lockout: 5 wrong passwords locks the
+        // account for 15 minutes, regardless of IP (the IP limiter alone can
+        // be sidestepped). Columns are added lazily in models/db.js.
+        const lockedUntil = users[0].locked_until ? new Date(users[0].locked_until) : null;
+        if (lockedUntil && lockedUntil > new Date()) {
+          const mins = Math.ceil((lockedUntil - new Date()) / 60000);
+          return res.status(429).json({
+            error: `Too many wrong passwords. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`,
+            code: 'ACCOUNT_LOCKED'
+          });
+        }
+
         const valid = await bcrypt.compare(
           password,
           users[0].password_hash
         );
 
         if (!valid) {
+          try {
+            const fails = (users[0].failed_logins || 0) + 1;
+            if (fails >= 5) {
+              await db.execute('UPDATE users SET failed_logins=0, locked_until=DATE_ADD(NOW(), INTERVAL 15 MINUTE) WHERE id=?', [users[0].id]);
+              await logSecurityEvent(db, { userId: users[0].id, type: 'ACCOUNT_LOCKED', req });
+            } else {
+              await db.execute('UPDATE users SET failed_logins=? WHERE id=?', [fails, users[0].id]);
+            }
+          } catch (e) { /* columns missing — ignore */ }
           return res.status(401).json({
             error: 'Invalid credentials'
           });
         }
+
+        try { await db.execute('UPDATE users SET failed_logins=0, locked_until=NULL WHERE id=?', [users[0].id]); } catch (e) {}
 
         user = users[0];
       }
@@ -173,6 +196,7 @@ router.post('/login', async (req, res) => {
       const deviceId = req.headers['x-device-id'] || null;
       const deviceCheck = await checkOrBindDevice(db, user, deviceId);
       if (!deviceCheck.ok) {
+        await logSecurityEvent(db, { userId: user.id, type: 'DEVICE_MISMATCH_LOGIN', deviceId, req });
         return res.status(403).json({
           error: 'This account is registered to another device. Log in from the device you used to sign up or pay, or contact support.',
           code: 'DEVICE_MISMATCH',
@@ -193,7 +217,7 @@ router.post('/login', async (req, res) => {
       catch (e) { console.error('startSession failed:', e.message); }
     }
 
-    const token = generateToken(user, sessionId);
+    const token = generateToken(user, sessionId, req.headers['x-device-id'] || null);
 
     const safeUser = {
       id: user.id,
@@ -283,7 +307,7 @@ router.post('/register', async (req, res) => {
       email,
       full_name,
       role
-    }, sessionId);
+    }, sessionId, req.headers['x-device-id'] || null);
 
     res.status(201).json({
       token,

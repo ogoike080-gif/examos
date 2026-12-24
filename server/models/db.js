@@ -280,6 +280,11 @@ async function createSchema() {
     console.log('✅ bound_device_id column added');
   } catch (e) { /* already exists — safe to ignore */ }
 
+  // Brute-force protection — see routes/auth.js /login (5 wrong passwords
+  // locks the account for 15 minutes).
+  try { await db.execute('ALTER TABLE users ADD COLUMN failed_logins INT NOT NULL DEFAULT 0'); } catch (e) { /* exists */ }
+  try { await db.execute('ALTER TABLE users ADD COLUMN locked_until DATETIME NULL'); } catch (e) { /* exists */ }
+
   // Add 'parent' role if upgrading from older version
   try {
     await db.execute(

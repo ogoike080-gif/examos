@@ -10,9 +10,17 @@ const JWT_SECRET = process.env.JWT_SECRET || 'examos-super-secret-key-2026';
 // been updated to pass one yet still gets a working token — it just won't
 // carry a `sid`, which authenticate() below treats the same as a stale
 // pre-this-feature token (see the comment there).
-function generateToken(user, sessionId) {
+function hashDevice(deviceId) {
+  return crypto.createHash('sha256').update(String(deviceId)).digest('hex').slice(0, 32);
+}
+
+// `deviceId` (the x-device-id header at login/payment time) is hashed into the
+// token as `did`. authenticate() below rejects the token if it is later sent
+// from a different device, so a copied/stolen token is useless elsewhere.
+function generateToken(user, sessionId, deviceId) {
   const payload = { id: user.id, email: user.email, role: user.role };
   if (sessionId) payload.sid = sessionId;
+  if (deviceId) payload.did = hashDevice(deviceId);
   return jwt.sign(
     payload,
     JWT_SECRET,
@@ -81,6 +89,48 @@ async function checkOrBindDevice(db, user, deviceId) {
   return { ok: true };
 }
 
+
+// Audit trail for security-relevant events (device mismatches, lockouts).
+// Best-effort: never lets logging break a request.
+let securityTableReady = false;
+async function logSecurityEvent(db, { userId = null, type, deviceId = null, req = null, detail = null }) {
+  try {
+    if (!securityTableReady) {
+      await db.execute(`CREATE TABLE IF NOT EXISTS security_events (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id VARCHAR(64) NULL,
+        event_type VARCHAR(40) NOT NULL,
+        device_id VARCHAR(128) NULL,
+        ip VARCHAR(64) NULL,
+        user_agent VARCHAR(255) NULL,
+        detail VARCHAR(255) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_sec_user (user_id), INDEX idx_sec_type (event_type)
+      )`);
+      securityTableReady = true;
+    }
+    await db.execute(
+      'INSERT INTO security_events (user_id, event_type, device_id, ip, user_agent, detail) VALUES (?,?,?,?,?,?)',
+      [userId, type, deviceId, req?.ip || null, (req?.headers?.['user-agent'] || '').slice(0, 255) || null, detail]
+    );
+  } catch (e) { /* ignore */ }
+}
+
+// Every authenticated request from a candidate must come from the device the
+// account is bound to — not just the login. Returns null if fine, or a reason.
+// An unbound legacy account binds to the first device that presents itself.
+async function deviceProblem(db, user, decoded, req) {
+  if (user.role !== 'candidate') return null;
+  const deviceId = req.headers['x-device-id'] || null;
+  if (!user.bound_device_id) {
+    if (deviceId) await db.execute('UPDATE users SET bound_device_id=? WHERE id=?', [deviceId, user.id]);
+    return null;
+  }
+  if (!deviceId || deviceId !== user.bound_device_id) return 'header';
+  if (decoded.did && decoded.did !== hashDevice(deviceId)) return 'token';
+  return null;
+}
+
 async function authenticate(req, res, next) {
   try {
     const authHeader = req.headers.authorization;
@@ -93,7 +143,7 @@ async function authenticate(req, res, next) {
 
     const db = getDB();
     const [users] = await db.execute(
-      'SELECT id, email, full_name, role, is_active, reg_number, class_name, current_session_id FROM users WHERE id = ?',
+      'SELECT id, email, full_name, role, is_active, reg_number, class_name, current_session_id, bound_device_id FROM users WHERE id = ?',
       [decoded.id]
     );
 
@@ -111,6 +161,15 @@ async function authenticate(req, res, next) {
       return res.status(401).json({
         error: 'This account was signed in elsewhere — you have been logged out here.',
         code: 'SESSION_SUPERSEDED',
+      });
+    }
+
+    const problem = await deviceProblem(db, users[0], decoded, req);
+    if (problem) {
+      await logSecurityEvent(db, { userId: users[0].id, type: 'DEVICE_MISMATCH_REQUEST', deviceId: req.headers['x-device-id'] || null, req, detail: problem });
+      return res.status(403).json({
+        error: 'This account is locked to another device. Contact support if you changed your phone.',
+        code: 'DEVICE_MISMATCH',
       });
     }
 
@@ -143,12 +202,14 @@ async function optionalAuthenticate(req, res, next) {
 
     const db = getDB();
     const [users] = await db.execute(
-      'SELECT id, email, full_name, role, is_active, reg_number, class_name, current_session_id FROM users WHERE id = ?',
+      'SELECT id, email, full_name, role, is_active, reg_number, class_name, current_session_id, bound_device_id FROM users WHERE id = ?',
       [decoded.id]
     );
 
     const sessionValid = decoded.sid && users[0] && decoded.sid === users[0].current_session_id;
-    req.user = (users[0] && users[0].is_active && sessionValid) ? users[0] : null;
+    let ok = !!(users[0] && users[0].is_active && sessionValid);
+    if (ok && await deviceProblem(db, users[0], decoded, req)) ok = false; // wrong device = anonymous
+    req.user = ok ? users[0] : null;
     next();
   } catch (err) {
     req.user = null; // invalid/expired token — treat as anonymous rather than rejecting
@@ -165,4 +226,4 @@ function authorize(...roles) {
   };
 }
 
-module.exports = { authenticate, optionalAuthenticate, authorize, generateToken, startSession, checkOrBindDevice, JWT_SECRET };
+module.exports = { logSecurityEvent, hashDevice, authenticate, optionalAuthenticate, authorize, generateToken, startSession, checkOrBindDevice, JWT_SECRET };

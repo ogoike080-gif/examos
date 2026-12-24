@@ -2,7 +2,14 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 
-const API = '/api';
+// Same env-aware pattern as utils/api.js — this file makes its own
+// direct axios calls instead of going through that shared wrapper, so it
+// needs its own copy of this fallback. A bare '/api' resolves relative to
+// wherever the page is loaded from: on the real website that's the same
+// origin as the server, so it works — but inside the packaged Android app
+// (Capacitor), the page loads from a local address with no server behind
+// it at all, so every request here was silently hitting nothing.
+const API = import.meta.env.VITE_API_URL || '/api';
 
 // ── Paystack inline payment ───────────────────────────────────
 function loadPaystackScript() {
@@ -15,8 +22,44 @@ function loadPaystackScript() {
   });
 }
 
+const isNativeApp = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+
 export function usePaystack() {
   const pay = async ({ email, full_name, amount, metadata = {}, onSuccess, onClose }) => {
+    // ── Native app: hosted checkout in a real browser window ──
+    // Paystack's inline popup fails inside the Android WebView, so the server
+    // starts the transaction and we open its checkout page in the system
+    // browser, then verify when the user closes it.
+    if (isNativeApp()) {
+      const res = await axios.post(`${API}/payments/initialize`, { email, full_name, amount, metadata, mode: 'redirect' });
+      const { reference, authorization_url } = res.data;
+      const { Browser } = await import('@capacitor/browser');
+
+      let handled = false;
+      const confirm = async () => {
+        if (handled) return;
+        handled = true;
+        for (let i = 0; i < 4; i++) {
+          try {
+            const r = await axios.post(`${API}/payments/verify`, { reference });
+            onSuccess && onSuccess(r.data);
+            return;
+          } catch (e) {
+            await new Promise(ok => setTimeout(ok, 2500));
+          }
+        }
+        toast.error('Payment not confirmed yet. If you were charged, reopen the app in a minute — access activates automatically.');
+        onClose && onClose();
+      };
+      const sub = await Browser.addListener('browserFinished', () => {
+        sub.remove();
+        confirm();
+      });
+      await Browser.open({ url: authorization_url });
+      return;
+    }
+
+    // ── Web: inline popup ──
     await loadPaystackScript();
     const res = await axios.post(`${API}/payments/initialize`, { email, full_name, amount, metadata });
     const { reference, public_key } = res.data;

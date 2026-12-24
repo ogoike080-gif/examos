@@ -9,7 +9,14 @@ import { usePaystack, isRealEmail } from './candidate/PaystackPayment';
 import { useAuthStore } from '../store';
 import { syllabusAPI, subjectAPI } from '../utils/api';
 
-const API = '/api';
+// Same env-aware pattern as utils/api.js — this file makes its own
+// direct axios calls instead of going through that shared wrapper, so it
+// needs its own copy of this fallback. A bare '/api' resolves relative to
+// wherever the page is loaded from: on the real website that's the same
+// origin as the server, so it works — but inside the packaged Android app
+// (Capacitor), the page loads from a local address with no server behind
+// it at all, so every request here was silently hitting nothing.
+const API = import.meta.env.VITE_API_URL || '/api';
 const LETTERS = ['A','B','C','D','E'];
 
 // Only used as a fallback if the live exam_bodies fetch fails — see
@@ -72,6 +79,41 @@ function safeParseArray(v) {
   try { const p = JSON.parse(v); return Array.isArray(p)?p:[]; } catch { return []; }
 }
 
+// Turns whatever is stored in correct_answers into the actual option TEXT(S)
+// that are correct. Stored data comes in several shapes: a JSON array of
+// option text, a JSON array of letters (["B"]), or a bare unquoted value
+// (B / 45.5). The old code only understood the first, so any question stored
+// the other ways never highlighted a right answer after reveal.
+function resolveCorrect(q) {
+  const opts = safeParseArray(q.options).map(o => String(o));
+  let list;
+  const raw = q.correct_answers;
+  if (Array.isArray(raw)) list = raw;
+  else if (raw === null || raw === undefined || raw === '') list = [];
+  else {
+    try { const p = JSON.parse(raw); list = Array.isArray(p) ? p : [p]; }
+    catch { list = [String(raw)]; }
+  }
+  const norm = (x) => String(x).trim().toLowerCase();
+  return list.map(a => String(a).trim()).filter(Boolean).map(s => {
+    const exact = opts.find(o => norm(o) === norm(s));
+    if (exact !== undefined) return exact;
+    const letter = s.match(/^(?:option\s*)?\(?([A-Za-z])\)?[.):]?$/i);
+    if (letter) {
+      const idx = letter[1].toUpperCase().charCodeAt(0) - 65;
+      if (opts[idx] !== undefined) return opts[idx];
+    }
+    const prefixed = s.match(/^\(?([A-Za-z])\)?[.):]\s+(.+)$/);
+    if (prefixed) {
+      const byText = opts.find(o => norm(o) === norm(prefixed[2]));
+      if (byText !== undefined) return byText;
+      const idx = prefixed[1].toUpperCase().charCodeAt(0) - 65;
+      if (opts[idx] !== undefined) return opts[idx];
+    }
+    return s;
+  });
+}
+
 // ── SETUP SCREEN ─────────────────────────────────────────────
 function SetupScreen({ onStart }) {
   const [searchParams] = useSearchParams();
@@ -85,6 +127,24 @@ function SetupScreen({ onStart }) {
   const [mode,      setMode]      = useState('practice'); // practice | exam | speed
   const [shuffle,   setShuffle]   = useState(true);
   const [showInstr, setShowInstr] = useState(false);
+
+  // Year dropdown lists ONLY years that have installed questions for the
+  // chosen exam + subject (server: GET /questions/years). Falls back to the
+  // generic list if the lookup fails, so the screen never goes blank.
+  const [availableYears, setAvailableYears] = useState(null);
+  useEffect(() => {
+    let off = false;
+    axios.get(`${API}/questions/years`, { params: { ...(examType !== 'CUSTOM' ? { exam_type: examType } : {}), subject } })
+      .then(r => {
+        if (off) return;
+        const ys = (r.data.years || []).map(String);
+        setAvailableYears(ys);
+        setYear(y => (y === 'All' || ys.includes(String(y))) ? y : 'All');
+      })
+      .catch(() => { if (!off) setAvailableYears(null); });
+    return () => { off = true; };
+  }, [examType, subject]);
+  const yearOptions = availableYears ? ['All', ...availableYears] : YEARS;
 
   const subjectTopics = TOPICS[subject] || TOPICS['default'];
 
@@ -198,7 +258,7 @@ function SetupScreen({ onStart }) {
               <label style={labelS}>Year</label>
               <select value={year} onChange={e => setYear(e.target.value)}
                 style={{ width:'100%', padding:'10px 12px', borderRadius:'var(--r)', border:'1.5px solid var(--border-md)', background:'var(--bg-raised)', color:'var(--text-primary)', fontFamily:'var(--font-body)', fontSize:14, cursor:'pointer' }}>
-                {YEARS.map(y => <option key={y} value={y}>{y}</option>)}
+                {yearOptions.map(y => <option key={y} value={y}>{y}</option>)}
               </select>
             </div>
             <div style={cardS}>
@@ -511,6 +571,13 @@ function PracticeEngine({ config, onFinish }) {
   // remaining===0 means these are the last free questions they have.
   const [freeTrial,  setFreeTrial]  = useState(null);
   const [showPaywall,setShowPaywall]= useState(false);
+  // Set instead of silently swapping in fake "Sample question" content
+  // (see loadQuestions below) — 'no-content' means the request succeeded
+  // but nothing real matched this subject/exam/year combo; 'network-error'
+  // means the request itself failed (offline, CORS, server down, etc).
+  // Distinguishing the two matters: one just needs a different selection,
+  // the other is worth retrying.
+  const [loadFailure, setLoadFailure] = useState(null);
   const timerRef = useRef(null);
 
   useEffect(() => { loadQuestions(); }, []);
@@ -563,9 +630,21 @@ function PracticeEngine({ config, onFinish }) {
       // self-serve practice picker queries questions directly, so filter here
       // too rather than relying solely on the Paper Type dropdown upstream.
       if (config.mode !== 'practice') qs = qs.filter(q => q.question_type !== 'essay');
-      if (qs.length === 0) qs = generateDemoQuestions(config.subject, config.count);
+      if (qs.length === 0) {
+        // The request succeeded — this is a real, empty result, not a
+        // failure. Faking content here (this used to insert 5 hardcoded
+        // "Sample question" placeholders) let a paying candidate practice
+        // on nonsense with no indication anything was wrong, and made a
+        // genuine content gap (nothing imported yet for this
+        // subject/exam/year) indistinguishable from an actual bug. Showing
+        // nothing, honestly, is the correct outcome for an empty result.
+        setLoadFailure('no-content');
+        setLoading(false);
+        return;
+      }
       if (config.shuffle) qs = qs.sort(() => Math.random() - 0.5);
       setQuestions(qs.slice(0, config.count));
+      setLoadFailure(null);
       // Practice mode only — this is where the free-trial paywall auto-pops
       // up after the last question. Exam/Speed mode already gets a hard
       // block via the 402 the global axios interceptor catches, since those
@@ -583,21 +662,14 @@ function PracticeEngine({ config, onFinish }) {
         setShowPaywall(true);
         setQuestions([]);
       } else {
-        // Demo questions if API fails or no questions found
-        setQuestions(generateDemoQuestions(config.subject, config.count));
+        // The request itself failed (offline, CORS, server down, a genuine
+        // 500) — this used to silently swap in fake demo content here too,
+        // which is actively harmful: it hides a real infrastructure problem
+        // behind what looks like working (if boring) content. Surface it
+        // instead, with a retry.
+        setLoadFailure('network-error');
       }
     } finally { setLoading(false); }
-  };
-
-  const generateDemoQuestions = (subject, count) => {
-    return Array.from({ length: Math.min(count, 5) }, (_, i) => ({
-      id: `demo-${i}`,
-      question_text: `Sample ${subject} question ${i+1}. This is a demo question. Add real questions in the admin panel.`,
-      options: ['Option A', 'Option B', 'Option C', 'Option D'],
-      correct_answers: JSON.stringify(['Option A']),
-      explanation: 'This is the explanation for this question.',
-      marks: 1,
-    }));
   };
 
   const handleAnswer = (qId, opt) => {
@@ -628,7 +700,7 @@ function PracticeEngine({ config, onFinish }) {
     // point under this scoring.
     const objectiveQs = questions.filter(q => safeParseArray(q.options).length > 0);
     const score = objectiveQs.reduce((s, q) => {
-      const correct = safeParseArray(q.correct_answers);
+      const correct = resolveCorrect(q);
       return answers[q.id] && correct.map(c=>c.toLowerCase().trim()).includes(answers[q.id].toLowerCase().trim()) ? s+1 : s;
     }, 0);
     onFinish({ questions, answers, score, total: objectiveQs.length, auto });
@@ -653,10 +725,64 @@ function PracticeEngine({ config, onFinish }) {
     );
   }
 
+  // Nothing to practice on, and it's not the paywall — either a genuine
+  // content gap (no real questions for this pick yet) or the request
+  // itself failed. See loadQuestions above; this replaces what used to be
+  // fake "Sample question" placeholders.
+  if (!loading && questions.length === 0 && loadFailure) {
+    const isNetwork = loadFailure === 'network-error';
+    return (
+      <div style={{ minHeight:'100dvh', background:'var(--bg-base)', display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
+        <div style={{ maxWidth:380, textAlign:'center' }}>
+          <div style={{ fontSize:40, marginBottom:16 }}>{isNetwork ? '📡' : '📭'}</div>
+          <h2 style={{ fontFamily:'var(--font-display)', fontSize:18, marginBottom:8 }}>
+            {isNetwork ? "Couldn't load questions" : 'No questions here yet'}
+          </h2>
+          <p style={{ fontSize:13.5, color:'var(--text-secondary)', lineHeight:1.6, marginBottom:20 }}>
+            {isNetwork
+              ? "Check your internet connection and try again. If this keeps happening, the server may be temporarily unavailable."
+              : `Nothing's been added yet for ${config.subject} under ${config.examType}${config.year && config.year !== 'All' ? ` (${config.year})` : ''}. Try a different subject, exam body, or year.`}
+          </p>
+          <div style={{ display:'flex', gap:10, justifyContent:'center' }}>
+            {isNetwork && (
+              <button className="btn btn-primary" onClick={() => { setLoadFailure(null); setLoading(true); loadQuestions(); }}>
+                Try Again
+              </button>
+            )}
+            <button className="btn btn-secondary" onClick={() => window.history.back()}>
+              {isNetwork ? 'Go Back' : 'Choose Different Subject'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // A question with no usable recorded answer would reveal nothing. When the
+  // student reveals one, ask the server to solve it (it also saves the answer
+  // for everyone after) and merge the result in so the right option lights up.
+  const solvingRef = useRef(new Set());
+  useEffect(() => {
+    const cq = questions[current];
+    if (!cq || !revealed[cq.id]) return;
+    if (safeParseArray(cq.options).length === 0) return;
+    if (resolveCorrect(cq).length > 0) return;
+    if (solvingRef.current.has(cq.id)) return;
+    solvingRef.current.add(cq.id);
+    axios.post(`${API}/questions/${cq.id}/generate-explanation`)
+      .then(r => {
+        const ca = r.data?.correct_answers;
+        if (Array.isArray(ca) && ca.length) {
+          setQuestions(qs => qs.map(x => x.id === cq.id ? { ...x, correct_answers: ca } : x));
+        }
+      })
+      .catch(() => { solvingRef.current.delete(cq.id); });
+  }, [current, revealed, questions]);
+
   const q = questions[current];
   if (!q) return null;
   const opts = safeParseArray(q.options);
-  const correctAnswers = safeParseArray(q.correct_answers);
+  const correctAnswers = resolveCorrect(q);
   const selected = answers[q.id];
   const isRevealed = revealed[q.id];
   const isWarning = timeLeft < 300;
@@ -664,6 +790,7 @@ function PracticeEngine({ config, onFinish }) {
   const answered = Object.keys(answers).length;
 
   const isCorrect = (opt) => correctAnswers.map(c=>c.toLowerCase().trim()).includes(opt.toLowerCase().trim());
+
 
   return (
     <div style={{ minHeight:'100dvh', background:'var(--bg-base)', display:'flex', flexDirection:'column' }}>
@@ -883,7 +1010,7 @@ function ResultsScreen({ result, config, onRetry, onNew }) {
             {questions.map((q,i) => {
               const opts = safeParseArray(q.options);
               const isEssay = opts.length === 0;
-              const correctAnswers = safeParseArray(q.correct_answers);
+              const correctAnswers = resolveCorrect(q);
               const userAnswer = answers[q.id];
               const correct = !isEssay && userAnswer && correctAnswers.map(c=>c.toLowerCase().trim()).includes(userAnswer.toLowerCase().trim());
               return (

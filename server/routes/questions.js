@@ -178,6 +178,56 @@ router.post('/ai-generate', authenticate, authorize('superadmin', 'admin', 'exam
 });
 
 // GET /api/questions  ← list all questions
+// GET /api/questions/years?exam_type=&subject=  — only the past-paper years
+// that actually have active questions installed for that exam body / subject,
+// newest first, with counts. Powers the Year dropdown on the practice setup
+// screens so students never pick a year that has nothing in it. Public (same
+// as the question fetch itself) and must stay above '/:id'.
+router.get('/years', optionalAuthenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    const { exam_type, subject } = req.query;
+    let where = 'q.is_active = TRUE';
+    const params = [];
+    if (subject && subject !== 'All') { where += ' AND s.name = ?'; params.push(subject); }
+    if (exam_type && exam_type !== 'CUSTOM') {
+      where += ' AND (q.exam_body = ? OR JSON_CONTAINS(q.exam_types, ?))';
+      params.push(exam_type, JSON.stringify(exam_type));
+    }
+    let years;
+    try {
+      const [rows] = await db.execute(
+        `SELECT jt.tag AS year, COUNT(*) AS count
+         FROM questions q
+         LEFT JOIN subjects s ON q.subject_id = s.id
+         JOIN JSON_TABLE(q.tags, '$[*]' COLUMNS (tag VARCHAR(40) PATH '$')) jt
+         WHERE ${where} AND jt.tag REGEXP '^[0-9]{4}$'
+         GROUP BY jt.tag ORDER BY jt.tag DESC`,
+        params
+      );
+      years = rows.map(r => ({ year: String(r.year), count: Number(r.count) }));
+    } catch (e) {
+      // Older MySQL without JSON_TABLE — tally the tags in JS instead.
+      const [rows] = await db.execute(
+        `SELECT q.tags FROM questions q LEFT JOIN subjects s ON q.subject_id = s.id WHERE ${where}`,
+        params
+      );
+      const tally = {};
+      for (const r of rows) {
+        let tags = r.tags;
+        if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { tags = []; } }
+        if (!Array.isArray(tags)) continue;
+        for (const t of new Set(tags.map(String))) if (/^\d{4}$/.test(t)) tally[t] = (tally[t] || 0) + 1;
+      }
+      years = Object.keys(tally).sort((a, b) => b.localeCompare(a)).map(y => ({ year: y, count: tally[y] }));
+    }
+    res.json({ years: years.map(y => y.year), counts: years });
+  } catch (err) {
+    console.error('GET /questions/years error:', err.message);
+    res.status(500).json({ error: 'Failed to load years' });
+  }
+});
+
 router.get('/', optionalAuthenticate, async (req, res) => {
   try {
     const db = getDB();
@@ -499,7 +549,7 @@ router.post('/:id/generate-explanation', optionalAuthenticate, async (req, res) 
     if (!question) return res.status(404).json({ error: 'Question not found' });
 
     if (question.explanation && !isBareAnswerLetter(question.explanation)) {
-      return res.json({ explanation: question.explanation, cached: true });
+      return res.json({ explanation: question.explanation, cached: true, correct_answers: parseAnswerList(question.correct_answers) });
     }
 
     const options = Array.isArray(question.options) ? question.options
@@ -537,7 +587,7 @@ router.post('/:id/generate-explanation', optionalAuthenticate, async (req, res) 
         if (solve.explanation) {
           // The solve call's own worked steps already ARE a real
           // explanation — no need to call explainAnswer a second time.
-          return res.json({ explanation: solve.explanation, cached: false, auto_solved: true });
+          return res.json({ explanation: solve.explanation, cached: false, auto_solved: true, correct_answers });
         }
       } else if (solve.status === 'quota_exceeded') {
         return res.status(429).json({
@@ -585,7 +635,7 @@ router.post('/:id/generate-explanation', optionalAuthenticate, async (req, res) 
     if (explanation) {
       await db.execute('UPDATE questions SET explanation=? WHERE id=?', [explanation, question.id]);
     }
-    res.json({ explanation, cached: false, blocked: explanation === EXPLANATION_BLOCKED_MARKER });
+    res.json({ explanation, cached: false, blocked: explanation === EXPLANATION_BLOCKED_MARKER, correct_answers });
   } catch (err) {
     console.error('POST /questions/:id/generate-explanation error:', err.message);
     // 429, not a generic 500 — this is Gemini's rate limit, not our server

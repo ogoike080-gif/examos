@@ -146,7 +146,7 @@ async function finalizePayment(db, payment, paystackData) {
     // here too — this checkout-created account's first login is this
     // session, same as a normal /auth/login or /auth/register.
     const sessionId = await startSession(db, userId);
-    const token = generateToken({ id: userId, email, full_name: fullName, role: 'candidate' }, sessionId);
+    const token = generateToken({ id: userId, email, full_name: fullName, role: 'candidate' }, sessionId, payment.pending_device_id || null);
     newSession = { token, user: { id: userId, email, full_name: fullName, role: 'candidate' } };
   }
 
@@ -234,11 +234,55 @@ router.post('/initialize', optionalAuthenticate, async (req, res) => {
       [uuidv4(), req.user ? req.user.id : null, req.user ? null : full_name.trim(), req.user ? null : email, deviceId, reference, amount, planId, plan.name, examBody]
     );
 
+    // Native app (Capacitor) mode: Paystack's inline popup does not work inside
+    // an Android WebView ("We could not start this transaction - Network Error"),
+    // so for the app we start the transaction server-side and hand back a
+    // hosted checkout URL that the app opens in a real browser window.
+    if (req.body.mode === 'redirect') {
+      if (!PAYSTACK_SECRET) {
+        return res.status(503).json({ error: 'Payments are not configured on this server yet — contact support.' });
+      }
+      const base = (process.env.CLIENT_URL || 'https://studynavo.com').replace(/\/+$/, '');
+      try {
+        const init = await axios.post(
+          'https://api.paystack.co/transaction/initialize',
+          {
+            email,
+            amount: Number(amount) * 100, // kobo
+            reference,
+            currency: 'NGN',
+            callback_url: `${base}/api/payments/callback`,
+            metadata: metadata || {},
+          },
+          { headers: { Authorization: `Bearer ${PAYSTACK_SECRET}` } }
+        );
+        return res.json({ reference, authorization_url: init.data.data.authorization_url });
+      } catch (e) {
+        const msg = e.response?.data?.message || e.message;
+        console.error('Paystack initialize error:', msg);
+        await db.execute("UPDATE payments SET status='failed' WHERE reference=?", [reference]);
+        return res.status(502).json({ error: `Could not start payment: ${msg}` });
+      }
+    }
+
     res.json({ reference, public_key: PAYSTACK_PUBLIC });
   } catch (err) {
     console.error('payment initialize error:', err.message);
     res.status(500).json({ error: err.message });
   }
+});
+
+// ── GET /api/payments/callback ────────────────────────────────
+// Where Paystack sends the browser after checkout in the native app. It only
+// shows a "done, go back to the app" page; the app itself confirms the payment
+// by calling /verify when this browser window is closed.
+router.get('/callback', (req, res) => {
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>StudyNavo payment</title>
+<style>body{font-family:system-ui,sans-serif;background:#f5f7ff;color:#1b2340;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;text-align:center;padding:24px}
+.c{max-width:360px}h1{font-size:22px;margin:12px 0}p{color:#55608a;line-height:1.5}.t{font-size:48px}</style></head>
+<body><div class="c"><div class="t">✅</div><h1>Payment received</h1>
+<p>Close this window (tap <b>Done</b> or the back arrow) to return to StudyNavo. Your access will be activated automatically.</p></div></body></html>`);
 });
 
 // ── POST /api/payments/verify ─────────────────────────────────
@@ -306,7 +350,10 @@ router.post('/verify', optionalAuthenticate, async (req, res) => {
       // anonymous "Practice Free" checkout) — the client uses this to log
       // the candidate straight in, so entering their name/email at checkout
       // doubles as signing up, with no separate registration step.
-      new_session: result.newSession || null,
+      // The auto-login token is only handed to the device that started this
+      // payment — someone who learns the reference can't take over the account
+      // from another device.
+      new_session: (result.newSession && (!payment.pending_device_id || payment.pending_device_id === (req.headers['x-device-id'] || null))) ? result.newSession : null,
     });
   } catch (err) {
     console.error('payment verify error:', err.message);

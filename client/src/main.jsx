@@ -51,6 +51,15 @@ restoreToken();
 axios.interceptors.response.use(
   (res) => res,
   (error) => {
+    // Account is locked to another device: end this session at once.
+    if (error.response?.status === 403 && error.response?.data?.code === 'DEVICE_MISMATCH') {
+      const url = error.config?.url || '';
+      if (!url.includes('/auth/login')) {
+        localStorage.removeItem('examos-auth');
+        delete axios.defaults.headers.common['Authorization'];
+        window.location.href = '/login';
+      }
+    }
     if (error.response?.status === 401) {
       const url = error.config?.url || '';
       // Don't redirect if the login call itself failed
