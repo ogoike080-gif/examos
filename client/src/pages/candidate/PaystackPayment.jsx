@@ -22,6 +22,16 @@ function loadPaystackScript() {
   });
 }
 
+// The native Browser plugin is reached through Capacitor's own global instead
+// of `import '@capacitor/browser'`. That keeps the plugin out of the website
+// build (Vite/Railway would otherwise have to resolve it), while the Android
+// app still gets it from the native side via `npx cap sync`.
+let _nativeBrowser = null;
+function getNativeBrowser() {
+  if (!_nativeBrowser) _nativeBrowser = window.Capacitor.registerPlugin('Browser');
+  return _nativeBrowser;
+}
+
 const isNativeApp = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
 
 export function usePaystack() {
@@ -33,7 +43,7 @@ export function usePaystack() {
     if (isNativeApp()) {
       const res = await axios.post(`${API}/payments/initialize`, { email, full_name, amount, metadata, mode: 'redirect' });
       const { reference, authorization_url } = res.data;
-      const { Browser } = await import('@capacitor/browser');
+      const Browser = getNativeBrowser();
 
       let handled = false;
       const confirm = async () => {
