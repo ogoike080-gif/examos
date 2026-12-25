@@ -301,6 +301,152 @@ Respond in JSON only (no markdown, no backticks):
   return data.questions;
 }
 
+
+// ── Syllabus-grounded, independently-verified question generation ──────────
+// Used when a scan can't be completed (see routes/importBatches.js
+// generate-more). Unlike generateQuestionsWithAI above, this
+//   1. only writes questions inside the given syllabus topic list for that
+//      exam body (never "anything vaguely Nigerian-curriculum"),
+//   2. has English-specific rules (passages, lexis & structure, oral forms),
+//   3. checks every question with a SECOND, blind solve — the model answers
+//      it without seeing the key — and keeps only those where both agree on
+//      one option. Anything the two passes disagree on is dropped.
+// Output still goes to human review; this raises accuracy, it does not
+// replace the reviewer.
+
+// Fallback English topics when no syllabus topics have been entered for the
+// exam body in Exam Body Manager. Broad, standard areas of the JAMB/WAEC/NECO
+// English papers — replace with the official syllabus topics for best results.
+const DEFAULT_ENGLISH_TOPICS = [
+  'Comprehension and Cloze Passages',
+  'Sentence Interpretation',
+  'Synonyms and Antonyms (Lexis)',
+  'Idioms and Idiomatic Expressions',
+  'Concord (Subject-Verb Agreement)',
+  'Tenses and Verb Forms',
+  'Parts of Speech',
+  'Sentence Structure: Phrases, Clauses and Sentence Types',
+  'Prepositions and Phrasal Verbs',
+  'Punctuation and Spelling',
+  'Figures of Speech',
+  'Oral English: Vowel and Consonant Sounds',
+  'Oral English: Rhymes and Word Stress',
+];
+
+const ENGLISH_RULES = `
+ENGLISH LANGUAGE RULES (accuracy is critical — a wrong or arguable key harms students):
+- Use standard Nigerian/British English spelling and usage.
+- Every question must have exactly ONE option that is clearly correct under standard formal English; the other three must be clearly wrong. Never write a question where two options could be defended. Avoid contested usage points (e.g. "none is/are", split infinitives, "whom" vs "who" in speech).
+- Comprehension and Cloze: write ONE short ORIGINAL passage (110-170 words, simple Nigerian-relevant context). Because every question is stored on its own, put the full passage at the start of EACH of that passage's question_text values, then the question. Use at most one passage per 5 questions and 3-4 questions per passage. Answers must be directly supported by the passage text. Never reproduce a published text.
+- Lexis (synonyms/antonyms/idioms): put the target word in a short sentence that fixes its meaning, underline it with *asterisks*, and use only common words/idioms that a standard dictionary clearly supports.
+- Concord/tenses/grammar: test one rule per question; the sentence must contain exactly one tested gap or error.
+- Oral English: ONLY write items whose answer is unambiguous in standard British (RP/Nigerian standard) pronunciation — rhyme, same-vowel-sound, or same-consonant-sound questions using very common words written normally. Do NOT use IPA symbols. If you are not certain of a pronunciation answer, write a different question instead.
+- Never create a question about a prescribed literature text.`;
+
+function distributeAcrossTopics(topics, count) {
+  const shuffled = [...topics].sort(() => Math.random() - 0.5);
+  const quota = new Map(shuffled.map(t => [t, 0]));
+  for (let i = 0; i < count; i++) {
+    const t = shuffled[i % shuffled.length];
+    quota.set(t, quota.get(t) + 1);
+  }
+  return [...quota.entries()].filter(([, n]) => n > 0);
+}
+
+async function generateSyllabusQuestions({ subject, examBody, year, count, topics = [] }) {
+  const isEnglish = /english/i.test(subject || '');
+  let topicList = (topics || []).filter(Boolean);
+  let usedFallbackTopics = false;
+  if (!topicList.length && isEnglish) { topicList = DEFAULT_ENGLISH_TOPICS; usedFallbackTopics = true; }
+
+  const norm = (x) => String(x).trim().toLowerCase().replace(/\s+/g, ' ');
+  const topicByNorm = new Map(topicList.map(t => [norm(t), t]));
+  const verified = [];
+  let droppedUnverified = 0;
+  let droppedInvalid = 0;
+
+  for (let round = 0; round < 2 && verified.length < count; round++) {
+    const need = count - verified.length;
+    const toWrite = Math.min(40, Math.ceil(need * (round === 0 ? 1.35 : 1.6)));
+    const quotas = topicList.length ? distributeAcrossTopics(topicList, toWrite) : null;
+
+    const prompt = `You are a senior ${examBody || 'Nigerian'} ${subject} examiner writing multiple-choice questions for a ${year ? year + ' ' : ''}${examBody || ''} past-question style paper.
+
+Write exactly ${toWrite} questions.
+${quotas
+  ? `Stay STRICTLY inside these syllabus topics, using this distribution (topic: number of questions). Each question's "topic" must be copied exactly from this list:\n${quotas.map(([t, n]) => `- ${t}: ${n}`).join('\n')}`
+  : `Stay strictly inside the standard ${examBody || 'WAEC/JAMB/NECO'} ${subject} syllabus; give each question a short "topic" label.`}
+
+General rules:
+- Exactly 4 options per question, all plausible, all different, no "all of the above"/"none of the above".
+- One unambiguously correct option; put its FULL TEXT (not a letter) in correct_answers.
+- Each question must be fully self-contained (include any passage or sentence it needs).
+- Do not copy real past questions or published texts; write original items.
+- Difficulty: typical ${examBody || 'WAEC/JAMB'} level for SS3 students.
+- A short explanation (1-2 sentences) stating why the key is right.
+${isEnglish ? ENGLISH_RULES : ''}
+
+Respond in JSON only (no markdown, no backticks):
+{"questions":[{"topic":"...","question_text":"...","options":["...","...","...","..."],"correct_answers":["exact text of the correct option"],"explanation":"..."}]}`;
+
+    let generated = [];
+    try {
+      const response = await ai.models.generateContent({ model: MODEL, contents: prompt });
+      generated = extractJSON(checkResponseUsable(response, 'generateSyllabusQuestions')).questions || [];
+    } catch (err) {
+      if (round === 0) throw err; // nothing produced at all — surface the real error
+      break;
+    }
+
+    // Structural validation
+    const candidates = [];
+    for (const q of generated) {
+      const options = Array.isArray(q?.options) ? q.options.map(o => String(o).trim()) : [];
+      const key = Array.isArray(q?.correct_answers) ? String(q.correct_answers[0] || '').trim() : '';
+      const distinct = new Set(options.map(norm));
+      const keyIdx = options.findIndex(o => norm(o) === norm(key));
+      const topicName = topicByNorm.get(norm(q?.topic || ''));
+      const ok = q?.question_text && options.length === 4 && distinct.size === 4 && options.every(Boolean) && keyIdx >= 0
+        && (!topicList.length || topicName);
+      if (!ok) { droppedInvalid++; continue; }
+      candidates.push({
+        question_text: String(q.question_text).trim(),
+        options,
+        correct_answers: [options[keyIdx]],
+        explanation: q.explanation ? String(q.explanation).trim() : null,
+        topic: topicName || (q.topic ? String(q.topic) : null),
+      });
+    }
+
+    // Independent blind verification, a few at a time
+    let transient = 0;
+    const checked = [];
+    const CONC = 4;
+    for (let i = 0; i < candidates.length; i += CONC) {
+      const slice = candidates.slice(i, i + CONC);
+      const results = await Promise.all(slice.map(async (c) => {
+        const r = await solveObjectiveQuestion({ question_text: c.question_text, options: c.options, subject });
+        return { c, r };
+      }));
+      for (const { c, r } of results) {
+        if (!r.solvable && /quota|RESOURCE_EXHAUSTED|high demand|UNAVAILABLE|429|503/i.test(r.reason || '')) { transient++; continue; }
+        const idx = r.correct_answer_letter ? String(r.correct_answer_letter).toUpperCase().charCodeAt(0) - 65 : -1;
+        const agrees = r.solvable && idx >= 0 && c.options[idx] !== undefined
+          && norm(c.options[idx]) === norm(c.correct_answers[0]) && r.confidence !== 'low';
+        if (agrees) checked.push(c); else droppedUnverified++;
+      }
+    }
+    if (transient > 0 && checked.length === 0 && verified.length === 0) {
+      throw new Error('AI temporarily unavailable: quota or high demand reached while verifying questions');
+    }
+    for (const c of checked) {
+      if (verified.length < count) verified.push(c);
+    }
+  }
+
+  return { questions: verified, droppedUnverified, droppedInvalid, usedFallbackTopics };
+}
+
 /**
  * AI-assisted essay grading
  */
@@ -1092,6 +1238,7 @@ If a question genuinely doesn't fit any topic in the list well, use "topic": nul
 module.exports = {
   analyzeProctoringEvent,
   generateQuestionsWithAI,
+  generateSyllabusQuestions,
   gradeEssayWithAI,
   analyzeSessionBehavior,
   extractQuestionsFromImage,

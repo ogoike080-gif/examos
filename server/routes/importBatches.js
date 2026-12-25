@@ -26,7 +26,7 @@ const AdmZip = require('adm-zip');
 const { v4: uuidv4 } = require('uuid');
 const { getDB } = require('../models/db');
 const { authenticate, authorize } = require('../middleware/auth');
-const { extractQuestionsFromImage, reverifyLowConfidenceQuestion, solveObjectiveQuestion, reconstructDiagramSVG, qualityCheckDiagram, parseGeminiError, generateQuestionsWithAI, classifyQuestionTopics } = require('../ai/questionGenerator');
+const { extractQuestionsFromImage, reverifyLowConfidenceQuestion, solveObjectiveQuestion, reconstructDiagramSVG, qualityCheckDiagram, parseGeminiError, generateQuestionsWithAI, generateSyllabusQuestions, classifyQuestionTopics } = require('../ai/questionGenerator');
 const { computeConfidence } = require('../services/confidenceScoring');
 const { hasRealOptionContent } = require('../utils/answerQuality');
 
@@ -687,32 +687,54 @@ router.post('/:id/generate-more', authenticate, authorize('superadmin', 'admin',
     );
     let nextNumber = (maxNum || 0) + 1;
 
-    const generated = await generateQuestionsWithAI({
+    // Syllabus topics for this exact exam body + subject (same chain the
+    // topic picker and AI-Assign Topics use). Generation is restricted to
+    // these, so AI-written filler stays inside the exam body's syllabus.
+    const [topicRows] = await db.execute(
+      `SELECT st.id, st.name
+       FROM syllabus_topics st
+       JOIN syllabus_subjects ss ON st.syllabus_subject_id = ss.id
+       JOIN examinations e ON ss.examination_id = e.id
+       JOIN exam_bodies eb ON e.exam_body_id = eb.id
+       WHERE eb.code = ? AND ss.linked_subject_id = ? AND st.is_active = TRUE
+       ORDER BY st.display_order, st.name`,
+      [batch.exam_body, batch.subject_id]
+    ).catch(() => [[]]);
+    const topicIdByName = new Map(topicRows.map(t => [t.name.trim().toLowerCase().replace(/\s+/g, ' '), t.id]));
+
+    const gen = await generateSyllabusQuestions({
       subject: batch.subject_name,
-      topic: `mixed topics across the standard ${batch.exam_body} syllabus, appropriate for a ${batch.year} past-question paper`,
-      difficulty: 'medium',
+      examBody: batch.exam_body,
+      year: batch.year,
       count,
-      exam_type: batch.exam_body,
+      topics: topicRows.map(t => t.name),
     });
+    const generated = gen.questions;
+    if (!generated.length) {
+      return res.status(422).json({
+        error: `The AI could not produce questions that passed the accuracy check this time (${gen.droppedUnverified} failed verification, ${gen.droppedInvalid} were malformed). Try again in a moment.`,
+      });
+    }
 
     let inserted = 0;
     for (const q of generated) {
+      const topicId = q.topic ? (topicIdByName.get(String(q.topic).trim().toLowerCase().replace(/\s+/g, ' ')) || null) : null;
       await db.execute(
         `INSERT INTO staged_questions
-         (id, import_batch_id, subject_id, exam_body, year, paper_type, question_number,
+         (id, import_batch_id, subject_id, topic_id, exam_body, year, paper_type, question_number,
           question_text, question_type, options, correct_answers, explanation,
           media_url, source_photo, confidence_score, confidence_label, review_status, review_notes,
           answer_candidates)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
         [
-          uuidv4(), req.params.id, batch.subject_id, batch.exam_body, batch.year,
+          uuidv4(), req.params.id, batch.subject_id, topicId, batch.exam_body, batch.year,
           batch.paper_type, nextNumber++,
-          q.question_text, q.question_type || 'mcq',
+          q.question_text, 'mcq',
           JSON.stringify(q.options || []), JSON.stringify(q.correct_answers || []),
           q.explanation || null,
-          80, 'medium',
-          'needs_review', // AI-generated-from-scratch still gets a human look before publish, same as any low/medium-confidence extracted row
-          'AI-generated to complete the set — not from the original scanned paper',
+          85, 'medium',
+          'needs_review', // AI-generated still gets a human look before publish
+          `AI-generated to fill a gap (scan failed or missing) — syllabus topic: ${q.topic || 'n/a'}; answer independently verified by a second AI pass. Not from the original scanned paper.${gen.usedFallbackTopics ? ' Built-in English topic list used (no syllabus topics entered for this exam body yet).' : ''}`,
           JSON.stringify([]),
         ]
       );
@@ -720,7 +742,7 @@ router.post('/:id/generate-more', authenticate, authorize('superadmin', 'admin',
     }
 
     await recomputeBatchCounts(db, req.params.id);
-    res.json({ message: `Generated ${inserted} question(s) — sitting in Needs Review like any other staged question`, inserted });
+    res.json({ message: `Generated ${inserted} verified question(s)${gen.droppedUnverified ? ` (${gen.droppedUnverified} discarded for failing the accuracy check)` : ''} — sitting in Needs Review like any other staged question`, inserted, discarded: gen.droppedUnverified });
   } catch (err) {
     const geminiErr = parseGeminiError(err);
     if (geminiErr.isQuotaExceeded) {
