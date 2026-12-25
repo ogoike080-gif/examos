@@ -856,7 +856,7 @@ function ExamScreen({ config, onFinish }) {
   }, [questions, answers, freeTrial, showPaywall]);
 
   if (loading) return (
-    <div style={{ minHeight:'100dvh', display:'flex', alignItems:'center', justifyContent:'center', flexDirection:'column', gap:16, background: isMobile ? '#0F172A' : '#F0F4F8' }}>
+    <div className={isMobile ? 'cinematic-bg' : ''} style={{ minHeight:'100dvh', display:'flex', alignItems:'center', justifyContent:'center', flexDirection:'column', gap:16, backgroundColor: isMobile ? '#04060E' : '#F0F4F8' }}>
       <div style={{ width:40, height:40, border:'4px solid #E2E8F0', borderTop:'4px solid #2563EB', borderRadius:'50%', animation:'spin 0.7s linear infinite' }}/>
       <p style={{ color: isMobile ? 'rgba(255,255,255,0.7)' : '#64748B', fontFamily:"'Inter',sans-serif" }}>Loading {config.count} questions...</p>
     </div>
@@ -867,7 +867,7 @@ function ExamScreen({ config, onFinish }) {
   // just the paywall rather than the question engine against an empty list.
   if (questions.length === 0 && showPaywall) {
     return (
-      <div style={{ minHeight:'100dvh', background: isMobile ? '#0F172A' : '#F0F4F8' }}>
+      <div className={isMobile ? 'cinematic-bg' : ''} style={{ minHeight:'100dvh', backgroundColor: isMobile ? '#04060E' : '#F0F4F8' }}>
         <FreeTrialPaywall onDismiss={() => window.history.back()} examBody={config.examType} />
       </div>
     );
@@ -880,7 +880,7 @@ function ExamScreen({ config, onFinish }) {
   if (questions.length === 0 && loadFailure) {
     const isNetwork = loadFailure === 'network-error';
     return (
-      <div style={{ minHeight:'100dvh', background: isMobile ? '#0F172A' : '#F0F4F8', display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
+      <div className={isMobile ? 'cinematic-bg' : ''} style={{ minHeight:'100dvh', backgroundColor: isMobile ? '#04060E' : '#F0F4F8', display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
         <div style={{ maxWidth:380, textAlign:'center' }}>
           <div style={{ fontSize:40, marginBottom:16 }}>{isNetwork ? '📡' : '📭'}</div>
           <h2 style={{ fontFamily:'var(--font-display)', fontSize:18, marginBottom:8, color: isMobile ? '#F1F1F5' : '#0F172A' }}>
@@ -1167,7 +1167,7 @@ function MobileExamScreen({
     progressPct >= 25  ? "Good start. Stay focused." : null;
 
   return (
-    <div style={{ minHeight:'100dvh', background:'#0F172A', fontFamily:"'Inter',sans-serif", display:'flex', flexDirection:'column' }}>
+    <div className="cinematic-bg" style={{ minHeight:'100dvh', backgroundColor:'#04060E', fontFamily:"'Inter',sans-serif", display:'flex', flexDirection:'column' }}>
 
       {/* ── STICKY HEADER ── */}
       <div style={{ position:'sticky', top:0, zIndex:30, background:'#1E293B', padding:'10px 14px 8px', flexShrink:0, boxShadow:'0 2px 8px rgba(0,0,0,0.2)' }}>

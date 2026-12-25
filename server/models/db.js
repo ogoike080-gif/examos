@@ -280,6 +280,13 @@ async function createSchema() {
     console.log('✅ bound_device_id column added');
   } catch (e) { /* already exists — safe to ignore */ }
 
+  // Answer audit — see routes/questions.js POST /audit-answers. A blind AI
+  // re-solve that disagrees with the recorded key flags the question here for
+  // an admin to accept/reject, instead of silently showing a wrong green tick.
+  try { await db.execute('ALTER TABLE questions ADD COLUMN answer_audited_at DATETIME NULL'); } catch (e) { /* exists */ }
+  try { await db.execute('ALTER TABLE questions ADD COLUMN answer_disputed TINYINT(1) NOT NULL DEFAULT 0'); } catch (e) { /* exists */ }
+  try { await db.execute('ALTER TABLE questions ADD COLUMN ai_suggested_answer TEXT NULL'); } catch (e) { /* exists */ }
+
   // Brute-force protection — see routes/auth.js /login (5 wrong passwords
   // locks the account for 15 minutes).
   try { await db.execute('ALTER TABLE users ADD COLUMN failed_logins INT NOT NULL DEFAULT 0'); } catch (e) { /* exists */ }

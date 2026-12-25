@@ -178,6 +178,128 @@ router.post('/ai-generate', authenticate, authorize('superadmin', 'admin', 'exam
 });
 
 // GET /api/questions  ← list all questions
+// ── Answer audit ───────────────────────────────────────────────────────────
+// Some published questions carry a WRONG recorded answer (e.g. a base-5
+// subtraction keyed as B when the working gives C). The green tick then
+// contradicts the explanation. This re-solves each objective question BLIND
+// (the model never sees the key) and flags any disagreement for an admin to
+// accept or reject. Nothing is changed automatically.
+let auditColsReady = false;
+async function ensureAuditColumns(db) {
+  if (auditColsReady) return;
+  for (const sql of [
+    'ALTER TABLE questions ADD COLUMN answer_audited_at DATETIME NULL',
+    'ALTER TABLE questions ADD COLUMN answer_disputed TINYINT(1) NOT NULL DEFAULT 0',
+    'ALTER TABLE questions ADD COLUMN ai_suggested_answer TEXT NULL',
+  ]) { try { await db.execute(sql); } catch (e) { /* exists */ } }
+  auditColsReady = true;
+}
+
+// Recorded key -> the actual option text (handles letters, bare values, text).
+function resolveKeyText(options, rawKey) {
+  const key = parseAnswerList(rawKey)[0];
+  if (key === undefined || key === null) return null;
+  const s = String(key).trim();
+  const norm = (x) => String(x).trim().toLowerCase();
+  const exact = options.find(o => norm(o) === norm(s));
+  if (exact !== undefined) return exact;
+  const m = s.match(/^(?:option\s*)?\(?([A-Za-z])\)?[.):]?$/i);
+  if (m) { const o = options[m[1].toUpperCase().charCodeAt(0) - 65]; if (o !== undefined) return o; }
+  return s;
+}
+
+const parseOpts = (v) => Array.isArray(v) ? v : (() => { try { return JSON.parse(v || '[]'); } catch { return []; } })();
+
+router.post('/audit-answers', authenticate, authorize('superadmin', 'admin'), async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAuditColumns(db);
+    const limit = Math.max(1, Math.min(15, Number(req.body.limit) || 10));
+    const exclude = (Array.isArray(req.body.exclude_ids) ? req.body.exclude_ids : []).map(String).slice(0, 2000);
+    const baseWhere = `q.is_active = TRUE AND q.question_type != 'essay' AND JSON_LENGTH(q.options) >= 2
+      AND q.correct_answers IS NOT NULL AND JSON_LENGTH(q.correct_answers) > 0 AND q.answer_audited_at IS NULL`;
+    const notIn = exclude.length ? ` AND q.id NOT IN (${exclude.map(() => '?').join(',')})` : '';
+
+    const [rows] = await db.execute(
+      `SELECT q.id, q.question_text, q.options, q.correct_answers, q.media_url, q.diagram_svg, s.name AS subject_name
+       FROM questions q LEFT JOIN subjects s ON q.subject_id = s.id
+       WHERE ${baseWhere}${notIn} ORDER BY q.id LIMIT ${limit}`, exclude
+    );
+
+    let checked = 0, disputed = 0, unverifiable = 0, quotaHit = false, retryDelay = null;
+    const skipIds = [];
+    for (const q of rows) {
+      const options = parseOpts(q.options);
+      const keyText = resolveKeyText(options, q.correct_answers);
+      // The solver can't see images, so a question that depends on one can't be judged.
+      if (q.media_url || q.diagram_svg || !hasRealOptionContent(options) || keyText === null) {
+        await db.execute('UPDATE questions SET answer_audited_at=NOW() WHERE id=?', [q.id]);
+        unverifiable++; continue;
+      }
+      const r = await solveObjectiveQuestion({ question_text: q.question_text, options, subject: q.subject_name });
+      if (!r.solvable && /quota|RESOURCE_EXHAUSTED|high demand|UNAVAILABLE|429|503/i.test(r.reason || '')) {
+        quotaHit = true; const pe = parseGeminiError(new Error(r.reason)); retryDelay = pe.retryDelaySeconds || null; break;
+      }
+      checked++;
+      const idx = r.correct_answer_letter ? String(r.correct_answer_letter).toUpperCase().charCodeAt(0) - 65 : -1;
+      const aiText = options[idx];
+      if (!r.solvable || aiText === undefined || r.confidence === 'low') {
+        await db.execute('UPDATE questions SET answer_audited_at=NOW() WHERE id=?', [q.id]);
+        unverifiable++; continue;
+      }
+      if (String(aiText).trim().toLowerCase() !== String(keyText).trim().toLowerCase()) {
+        await db.execute('UPDATE questions SET answer_audited_at=NOW(), answer_disputed=1, ai_suggested_answer=? WHERE id=?', [aiText, q.id]);
+        disputed++;
+      } else {
+        await db.execute('UPDATE questions SET answer_audited_at=NOW() WHERE id=?', [q.id]);
+      }
+    }
+    const [[{ remaining }]] = await db.execute(`SELECT COUNT(*) AS remaining FROM questions q WHERE ${baseWhere}`);
+    res.json({ checked, disputed, unverifiable, remaining, quota_exceeded: quotaHit, retry_delay_seconds: retryDelay });
+  } catch (err) {
+    console.error('POST /questions/audit-answers error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/disputed', authenticate, authorize('superadmin', 'admin'), async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAuditColumns(db);
+    const [rows] = await db.execute(
+      `SELECT q.id, q.question_text, q.options, q.correct_answers, q.ai_suggested_answer, s.name AS subject_name, q.exam_body
+       FROM questions q LEFT JOIN subjects s ON q.subject_id = s.id
+       WHERE q.is_active = TRUE AND q.answer_disputed = 1 ORDER BY q.id LIMIT 200`
+    );
+    res.json({ questions: rows.map(r => ({ ...r, options: parseOpts(r.options), recorded_answer: resolveKeyText(parseOpts(r.options), r.correct_answers) })) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// accept=true  -> the AI's answer becomes the recorded answer (old explanation cleared so a matching one is generated)
+// accept=false -> keep the recorded answer, clear the flag
+router.post('/:id/resolve-answer', authenticate, authorize('superadmin', 'admin'), async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAuditColumns(db);
+    const [rows] = await db.execute('SELECT id, ai_suggested_answer FROM questions WHERE id=?', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ error: 'Question not found' });
+    if (req.body.accept) {
+      if (!rows[0].ai_suggested_answer) return res.status(400).json({ error: 'No AI answer on record for this question' });
+      await db.execute(
+        'UPDATE questions SET correct_answers=?, explanation=NULL, answer_disputed=0, ai_suggested_answer=NULL WHERE id=?',
+        [JSON.stringify([rows[0].ai_suggested_answer]), req.params.id]
+      );
+    } else {
+      await db.execute('UPDATE questions SET answer_disputed=0, ai_suggested_answer=NULL WHERE id=?', [req.params.id]);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // GET /api/questions/years?exam_type=&subject=  — only the past-paper years
 // that actually have active questions installed for that exam body / subject,
 // newest first, with counts. Powers the Year dropdown on the practice setup
@@ -548,6 +670,13 @@ router.post('/:id/generate-explanation', optionalAuthenticate, async (req, res) 
     const question = rows[0];
     if (!question) return res.status(404).json({ error: 'Question not found' });
 
+    const DISPUTED_NOTE = '⚠️ The recorded answer for this question is being re-checked and may be wrong. Please treat this one with caution — our team is verifying it.';
+    try {
+      await ensureAuditColumns(db);
+      const [[flag]] = await db.execute('SELECT answer_disputed FROM questions WHERE id=?', [question.id]);
+      if (flag && flag.answer_disputed) return res.json({ explanation: DISPUTED_NOTE, cached: false, disputed: true });
+    } catch (e) { /* flag columns unavailable — carry on */ }
+
     if (question.explanation && !isBareAnswerLetter(question.explanation)) {
       return res.json({ explanation: question.explanation, cached: true, correct_answers: parseAnswerList(question.correct_answers) });
     }
@@ -632,6 +761,17 @@ router.post('/:id/generate-explanation', optionalAuthenticate, async (req, res) 
     // on every future page view. A real empty string, by contrast, is never
     // written here — explainAnswer only returns '' on a genuine transient
     // failure, which SHOULD be retried on the next view.
+    // explainAnswer reports KEY_MISMATCH when its own working contradicts the
+    // recorded answer — flag the question for admin review instead of caching
+    // a contradictory explanation or showing a wrong green tick as fact.
+    const mm = typeof explanation === 'string' && explanation.match(/^KEY_MISMATCH:\s*(.+)$/s);
+    if (mm) {
+      try {
+        await ensureAuditColumns(db);
+        await db.execute('UPDATE questions SET answer_disputed=1, ai_suggested_answer=? WHERE id=?', [mm[1].trim().slice(0, 1000), question.id]);
+      } catch (e) { /* ignore */ }
+      return res.json({ explanation: DISPUTED_NOTE, cached: false, disputed: true });
+    }
     if (explanation) {
       await db.execute('UPDATE questions SET explanation=? WHERE id=?', [explanation, question.id]);
     }

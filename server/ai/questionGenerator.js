@@ -985,7 +985,9 @@ ${(options || []).map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('\n
 
 Confirmed correct answer: ${correctList.join(', ') || '(not specified)'}
 
-Write a clear, concise, step-by-step explanation of how a student arrives at the correct answer — walk through the method/reasoning, not just a restatement of the answer. Suitable for a West African secondary school student preparing for WAEC/JAMB/NECO. Keep it focused: a few sentences to a short paragraph, not an essay.
+FIRST work the question out yourself. If your own working clearly gives a DIFFERENT option than the "confirmed" answer above, do NOT write a rambling explanation that tries to reconcile them. Instead reply with exactly this JSON and nothing else: {"explanation": "KEY_MISMATCH: <the full text of the option your working supports>"}.
+
+Otherwise, write a clear, concise, step-by-step explanation of how a student arrives at the correct answer — walk through the method/reasoning, not just a restatement of the answer. Suitable for a West African secondary school student preparing for WAEC/JAMB/NECO. Keep it focused: a few sentences to a short paragraph, not an essay.
 
 Write any mathematical content as LaTeX wrapped in single dollar signs, e.g. $x^2 + 3x - 4 = 0$, $\\frac{1}{2}$, $30^\\circ$ — this gets rendered with a real math typesetting engine, so don't convert it to Unicode or plain text yourself.
 

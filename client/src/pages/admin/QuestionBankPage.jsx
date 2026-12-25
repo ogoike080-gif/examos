@@ -101,6 +101,69 @@ function RepairDiagramsModal({ subjects, onClose, onDone }) {
 // Deactivating here uses the same is_active flag as the row's own Delete
 // action elsewhere in this page, so it's reversible from the Question
 // Builder if a question turns out to be fixable rather than junk.
+
+// Questions whose recorded answer disagreed with an independent AI re-solve.
+// Admin decides: use the AI's answer (explanation is cleared and regenerated)
+// or keep the recorded one.
+function DisputedAnswersModal({ onClose, onDone }) {
+  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState([]);
+  const [working, setWorking] = useState(null);
+
+  useEffect(() => {
+    questionAPI.disputedAnswers()
+      .then(r => setItems(r.data.questions || []))
+      .catch(err => toast.error(err.response?.data?.error || "Couldn't load disputed answers"))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const resolve = async (q, accept) => {
+    setWorking(q.id);
+    try {
+      await questionAPI.resolveAnswer(q.id, accept);
+      toast.success(accept ? 'Answer updated — a matching explanation will be regenerated' : 'Kept the recorded answer');
+      setItems(list => list.filter(x => x.id !== q.id));
+      onDone();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Failed');
+    } finally { setWorking(null); }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && onClose()}>
+      <div className="modal" style={{ maxWidth: 680, maxHeight:'85vh', display:'flex', flexDirection:'column' }}>
+        <div className="modal-header">
+          <h3>⚖️ Answers To Review{!loading ? ` (${items.length})` : ''}</h3>
+          <button onClick={onClose} style={{ background:'var(--bg-raised)', border:'1px solid var(--border)', borderRadius:'var(--r)', width:30, height:30, cursor:'pointer' }}>✕</button>
+        </div>
+        <div className="modal-body" style={{ overflowY:'auto' }}>
+          <p style={{ fontSize:13, color:'var(--text-secondary)', marginBottom:14, lineHeight:1.5 }}>
+            An independent AI re-solve disagreed with the recorded answer on these. Check the working yourself before accepting — the AI can be wrong too.
+          </p>
+          {loading && <div style={{ fontSize:13, padding:'16px 0' }}>Loading…</div>}
+          {!loading && items.length === 0 && <div style={{ fontSize:13, color:'var(--text-secondary)', padding:'16px 0' }}>Nothing to review.</div>}
+          <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+            {items.map(q => (
+              <div key={q.id} style={{ border:'1px solid var(--border)', borderRadius:10, padding:'10px 12px' }}>
+                <div style={{ fontSize:12, color:'var(--text-secondary)', marginBottom:4 }}>{q.subject_name || '—'} · {q.exam_body || '—'}</div>
+                <div style={{ fontSize:13.5, marginBottom:8, lineHeight:1.5 }}><MathText text={q.question_text} inline /></div>
+                <div style={{ fontSize:12.5, marginBottom:4 }}>Options: {(q.options || []).map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('   ')}</div>
+                <div style={{ fontSize:13, marginBottom:2 }}>✅ Recorded: <b>{q.recorded_answer ?? '—'}</b></div>
+                <div style={{ fontSize:13, marginBottom:10 }}>🤖 AI says: <b>{q.ai_suggested_answer}</b></div>
+                <div style={{ display:'flex', gap:8 }}>
+                  <button className="btn btn-primary" style={{ fontSize:12, padding:'5px 10px' }} disabled={working===q.id} onClick={() => resolve(q, true)}>Use AI answer</button>
+                  <button className="btn btn-secondary" style={{ fontSize:12, padding:'5px 10px' }} disabled={working===q.id} onClick={() => resolve(q, false)}>Keep recorded</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="modal-footer"><button className="btn btn-secondary" onClick={onClose}>Close</button></div>
+      </div>
+    </div>
+  );
+}
+
 function FlaggedOptionsModal({ onClose, onDone, navigate }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -378,6 +441,40 @@ export default function QuestionBankPage() {
 
   const [showRepair, setShowRepair] = useState(false);
   const [showFlagged, setShowFlagged] = useState(false);
+  const [showDisputed, setShowDisputed] = useState(false);
+  const [auditing, setAuditing] = useState(false);
+  const [auditProgress, setAuditProgress] = useState(null); // { checked, disputed, remaining }
+
+  // Re-solves every published objective question blind and flags those whose
+  // recorded answer disagrees. Loops in small batches until none are left.
+  const runAudit = async () => {
+    setAuditing(true);
+    let checked = 0, disputed = 0;
+    try {
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const res = await questionAPI.auditAnswers({ limit: 10 });
+        const d = res.data;
+        checked += d.checked + (d.unverifiable || 0);
+        disputed += d.disputed;
+        setAuditProgress({ checked, disputed, remaining: d.remaining });
+        if (d.quota_exceeded) {
+          toast(`Audited ${checked}, ${disputed} flagged. AI quota reached — run again ${d.retry_delay_seconds ? `in about ${d.retry_delay_seconds}s` : 'later'} to continue.`, { icon: '⏳', duration: 8000 });
+          break;
+        }
+        if (d.remaining === 0 || (d.checked + (d.unverifiable || 0)) === 0) {
+          toast.success(`Audit finished — ${checked} checked, ${disputed} flagged for review.`);
+          break;
+        }
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Audit failed');
+    } finally {
+      setAuditing(false);
+      if (disputed > 0) setShowDisputed(true);
+      load();
+    }
+  };
   const [rechecking, setRechecking] = useState(false);
 
   const runRecheckDiagrams = async () => {
@@ -421,6 +518,12 @@ export default function QuestionBankPage() {
           <Button variant="ghost" onClick={runRecheckDiagrams} disabled={rechecking} title="Gives every already-checked diagram a fresh automatic look — use this if some got stuck 'checked' due to a temporary AI outage">
             {rechecking ? '⏳ Queuing…' : '🔄 Recheck All Diagrams'}
           </Button>
+          <Button variant="ghost" onClick={runAudit} disabled={auditing} title="Re-solves each published question independently and flags answers that disagree with the recorded one">
+            {auditing ? `⏳ Auditing… ${auditProgress ? `(${auditProgress.checked} done, ${auditProgress.remaining} left, ${auditProgress.disputed} flagged)` : ''}` : '🔍 Audit Answers'}
+          </Button>
+          <Button variant="ghost" onClick={() => setShowDisputed(true)}>
+            ⚖️ Review Disputed
+          </Button>
           <Button variant="ghost" onClick={() => setShowFlagged(true)}>
             🚩 Flagged Options
           </Button>
@@ -433,6 +536,9 @@ export default function QuestionBankPage() {
 
       {showRepair && (
         <RepairDiagramsModal subjects={subjects} onClose={() => setShowRepair(false)} onDone={load} />
+      )}
+      {showDisputed && (
+        <DisputedAnswersModal onClose={() => setShowDisputed(false)} onDone={load} />
       )}
       {showFlagged && (
         <FlaggedOptionsModal onClose={() => setShowFlagged(false)} onDone={load} navigate={navigate} />

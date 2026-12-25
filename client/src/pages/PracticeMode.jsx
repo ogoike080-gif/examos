@@ -793,7 +793,7 @@ function PracticeEngine({ config, onFinish }) {
 
 
   return (
-    <div style={{ minHeight:'100dvh', background:'var(--bg-base)', display:'flex', flexDirection:'column' }}>
+    <div className="cinematic-themed" style={{ minHeight:'100dvh', backgroundColor:'var(--bg-base)', display:'flex', flexDirection:'column' }}>
       {/* Top bar */}
       <header style={{ height:52, display:'flex', alignItems:'center', gap:10, padding:'0 16px', background:'var(--bg-glass)', backdropFilter:'blur(20px)', WebkitBackdropFilter:'blur(20px)', borderBottom:'1px solid var(--border)', position:'sticky', top:0, zIndex:50, flexShrink:0 }}>
         <div style={{ flex:1, minWidth:0 }}>
