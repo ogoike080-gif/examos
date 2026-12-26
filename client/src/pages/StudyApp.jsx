@@ -144,6 +144,11 @@ function SetupScreen({ onStart }) {
   };
   const [examType,  setExamType]  = useState('WAEC');
   const [subject,   setSubject]   = useState(searchParams.get('subject') || 'Mathematics');
+  // Multi-subject test: pick 2–4 subjects and sit them in one session (like
+  // the real UTME's four-subject paper). `count` then means per subject.
+  const [multi,     setMulti]     = useState(false);
+  const [picked,    setPicked]    = useState([]);
+  const togglePicked = (name) => setPicked(p => p.includes(name) ? p.filter(x => x !== name) : (p.length >= 4 ? p : [...p, name]));
   const [year,      setYear]      = useState('All Years');
   const [count,     setCount]     = useState(60);
   const [duration,  setDuration]  = useState(120);
@@ -157,6 +162,7 @@ function SetupScreen({ onStart }) {
   const [availableYears, setAvailableYears] = useState(null);
   useEffect(() => {
     let off = false;
+    if (multi) { setYear('All Years'); return; }
     axios.get(`${API}/questions/years`, { params: { ...(examType !== 'CUSTOM' ? { exam_type: examType } : {}), subject } })
       .then(r => {
         if (off) return;
@@ -166,7 +172,7 @@ function SetupScreen({ onStart }) {
       })
       .catch(() => { if (!off) setAvailableYears(null); });
     return () => { off = true; };
-  }, [examType, subject]);
+  }, [examType, subject, multi]);
   const yearOptions = availableYears ? ['All Years', ...availableYears] : YEARS;
 
   // Was a fixed 6-button list — an exam body added in the admin's Exam Body
@@ -266,14 +272,36 @@ function SetupScreen({ onStart }) {
         {/* Subject + Year */}
         <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:16, marginBottom:16 }}>
           <div style={{ background:'#fff', borderRadius:12, padding:'20px', boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
-            <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>Subject</div>
-            <select value={subject} onChange={e => setSubject(e.target.value)} style={{ width:'100%', padding:'10px 12px', borderRadius:8, border:'1.5px solid #E2E8F0', background:'#F8FAFC', color:'#1E293B', fontFamily:"'Inter',sans-serif", fontSize:14, cursor:'pointer' }}>
-              {subjects.map(s => <option key={s} value={s}>{s}</option>)}
-            </select>
+            <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>
+              {multi ? `Subjects (${picked.length}/4)` : 'Subject'}
+            </div>
+            {!multi && (
+              <select value={subject} onChange={e => setSubject(e.target.value)} style={{ width:'100%', padding:'10px 12px', borderRadius:8, border:'1.5px solid #E2E8F0', background:'#F8FAFC', color:'#1E293B', fontFamily:"'Inter',sans-serif", fontSize:14, cursor:'pointer' }}>
+                {subjects.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
+            )}
+            {multi && (
+              <div style={{ display:'flex', flexWrap:'wrap', gap:6, maxHeight:150, overflowY:'auto' }}>
+                {subjects.map(s => {
+                  const on = picked.includes(s);
+                  const full = !on && picked.length >= 4;
+                  return (
+                    <button key={s} onClick={() => togglePicked(s)} disabled={full} style={{
+                      padding:'6px 12px', borderRadius:18, fontSize:12.5, fontWeight:700, cursor: full ? 'not-allowed' : 'pointer',
+                      border:`1.5px solid ${on ? '#2563EB' : '#E2E8F0'}`, background: on ? '#2563EB' : '#F8FAFC',
+                      color: on ? '#fff' : '#475569', opacity: full ? 0.4 : 1 }}>{on ? '✓ ' : ''}{s}</button>
+                  );
+                })}
+              </div>
+            )}
+            <button onClick={() => { setMulti(m => { if (!m && picked.length === 0) setPicked([subject]); return !m; }); }}
+              style={{ marginTop:10, background:'none', border:'none', color:'#2563EB', fontWeight:700, fontSize:12.5, cursor:'pointer', padding:0 }}>
+              {multi ? '← Back to one subject' : '＋ Test up to 4 subjects at once'}
+            </button>
           </div>
           <div style={{ background:'#fff', borderRadius:12, padding:'20px', boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
             <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>Year</div>
-            <select value={year} onChange={e => setYear(e.target.value)} style={{ width:'100%', padding:'10px 12px', borderRadius:8, border:'1.5px solid #E2E8F0', background:'#F8FAFC', color:'#1E293B', fontFamily:"'Inter',sans-serif", fontSize:14, cursor:'pointer' }}>
+            <select value={year} disabled={multi} onChange={e => setYear(e.target.value)} style={{ opacity: multi ? 0.5 : 1, width:'100%', padding:'10px 12px', borderRadius:8, border:'1.5px solid #E2E8F0', background:'#F8FAFC', color:'#1E293B', fontFamily:"'Inter',sans-serif", fontSize:14, cursor:'pointer' }}>
               {yearOptions.map(y => <option key={y} value={y}>{y}</option>)}
             </select>
           </div>
@@ -282,7 +310,7 @@ function SetupScreen({ onStart }) {
         {/* Questions + Duration */}
         <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:16, marginBottom:16 }}>
           <div style={{ background:'#fff', borderRadius:12, padding:'20px', boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
-            <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>No. of Questions</div>
+            <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:10 }}>{multi ? 'Questions per subject' : 'No. of Questions'}</div>
             <div style={{ display:'flex', flexWrap:'wrap', gap:8 }}>
               {[10,20,40,60,80,100].map(n => (
                 <button key={n} onClick={() => setCount(n)} style={{ padding:'7px 14px', borderRadius:8, border:`2px solid ${count===n?'#2563EB':'#E2E8F0'}`, background:count===n?'#EFF6FF':'#F8FAFC', color:count===n?'#2563EB':'#64748B', fontWeight:700, fontSize:13, cursor:'pointer', fontFamily:"'Inter',sans-serif", transition:'all 0.12s' }}>{n}</button>
@@ -364,21 +392,24 @@ function SetupScreen({ onStart }) {
         <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:16 }}>
           <div style={{ background:'#1E3A5F', borderRadius:12, padding:'18px 20px', color:'#fff' }}>
             <div style={{ fontSize:12, fontWeight:700, opacity:0.6, textTransform:'uppercase', letterSpacing:'0.07em', marginBottom:12 }}>Session Summary</div>
-            {[['Exam',examType],['Subject',subject],['Year',year],['Questions',count],['Duration',`${duration} min`],['Mode',mode.charAt(0).toUpperCase()+mode.slice(1)]].map(([k,v])=>(
+            {[['Exam',examType],[multi?'Subjects':'Subject',multi?(picked.join(', ')||'—'):subject],['Year',multi?'All Years':year],['Questions',multi?`${count} × ${picked.length||0} = ${count*picked.length}`:count],['Duration',`${duration} min`],['Mode',mode.charAt(0).toUpperCase()+mode.slice(1)]].map(([k,v])=>(
               <div key={k} style={{ display:'flex', justifyContent:'space-between', fontSize:12, padding:'5px 0', borderBottom:'1px solid rgba(255,255,255,0.1)' }}>
                 <span style={{ opacity:0.6 }}>{k}</span><span style={{ fontWeight:700 }}>{v}</span>
               </div>
             ))}
           </div>
           <div style={{ display:'flex', flexDirection:'column', gap:12 }}>
-            <button onClick={() => onStart({ examType, subject, year, count, duration, mode, shuffle })}
-              style={{ flex:1, background:'linear-gradient(135deg,#2563EB,#1D4ED8)', color:'#fff', border:'none', borderRadius:12, fontSize:16, fontWeight:800, cursor:'pointer', fontFamily:"'Inter',sans-serif", padding:'0 20px', boxShadow:'0 4px 16px rgba(37,99,235,0.3)', transition:'all 0.15s' }}
+            <button disabled={multi && picked.length < 2}
+              onClick={() => onStart(multi
+                ? { examType, subject: picked.join(' + '), subjects: picked, year: 'All Years', count, duration, mode: mode === 'adaptive' ? 'practice' : mode, shuffle }
+                : { examType, subject, year, count, duration, mode, shuffle })}
+              style={{ opacity: (multi && picked.length < 2) ? 0.5 : 1, flex:1, background:'linear-gradient(135deg,#2563EB,#1D4ED8)', color:'#fff', border:'none', borderRadius:12, fontSize:16, fontWeight:800, cursor:'pointer', fontFamily:"'Inter',sans-serif", padding:'0 20px', boxShadow:'0 4px 16px rgba(37,99,235,0.3)', transition:'all 0.15s' }}
               onMouseOver={e => e.currentTarget.style.transform='translateY(-2px)'}
               onMouseOut={e => e.currentTarget.style.transform=''}
             >
-              🚀 Start Session<br/><span style={{ fontSize:12, opacity:0.8, fontWeight:500 }}>{count} questions · {duration} min</span>
+              🚀 Start Session<br/><span style={{ fontSize:12, opacity:0.8, fontWeight:500 }}>{multi ? (picked.length < 2 ? 'Pick at least 2 subjects' : `${count * picked.length} questions · ${duration} min`) : `${count} questions · ${duration} min`}</span>
             </button>
-            <SaveOfflineButton config={{ examType, subject, year, count }} />
+            {!multi && <SaveOfflineButton config={{ examType, subject, year, count }} />}
           </div>
         </div>
       </div>
@@ -661,6 +692,7 @@ function ExamScreen({ config, onFinish }) {
   const [revealed,   setRevealed]   = useState({});
   const [bookmarked, setBookmarked] = useState(new Set());
   const [current,    setCurrent]    = useState(0);
+  const [missingSubjects, setMissingSubjects] = useState([]); // multi-subject: subjects with no installed questions
   const [timeLeft,   setTimeLeft]   = useState(config.mode==='study' ? 999999 : config.duration * 60);
   const [loading,    setLoading]    = useState(true);
   const [showCalc,   setShowCalc]   = useState(false);
@@ -776,13 +808,15 @@ function ExamScreen({ config, onFinish }) {
   }, [loading]);
 
   const loadQuestions = async () => {
+    // Multi-subject sessions ask for `count` questions PER subject.
+    const totalWanted = config.count * (config.subjects?.length || 1);
     // Offline: go straight to local cache, skip the network attempt entirely
     if (!navigator.onLine) {
       const cached = readOfflineCache(cacheKey);
       if (cached?.length) {
         let qs = cached.filter(isAnswerable);
-        if (config.shuffle) qs = [...qs].sort(() => Math.random() - 0.5);
-        setQuestions(qs.slice(0, config.count));
+        if (config.shuffle && !config.subjects) qs = [...qs].sort(() => Math.random() - 0.5);
+        setQuestions(qs.slice(0, totalWanted));
         setUsingOfflineCache(true);
         setLoading(false);
         return;
@@ -795,6 +829,34 @@ function ExamScreen({ config, onFinish }) {
     }
 
     try {
+      // ── Multi-subject: one fetch per subject, kept in subject order ──
+      if (config.subjects && config.subjects.length > 1) {
+        const results = await Promise.all(config.subjects.map(subj => {
+          const p = { limit: config.count, subject: subj };
+          if (config.examType !== 'CUSTOM') p.exam_type = config.examType;
+          return axios.get(`${API}/questions`, { params: p }).then(r => ({ subj, r }));
+        }));
+        let all = [];
+        const missing = [];
+        for (const { subj, r } of results) {
+          let sq = (r.data.questions || []).map(q => ({ ...q, options: safeParseArray(q.options) })).filter(isAnswerable);
+          if (!sq.length) { missing.push(subj); continue; }
+          if (config.shuffle) sq = sq.sort(() => Math.random() - 0.5);
+          all = all.concat(sq.slice(0, config.count).map(q => ({ ...q, _subject: subj })));
+          if (r.data.free_trial) setFreeTrial(r.data.free_trial);
+        }
+        if (missing.length) {
+          setMissingSubjects(missing);
+          setLoadFailure('no-content');
+          setQuestions([]);
+          return;
+        }
+        writeOfflineCache(cacheKey, all);
+        setQuestions(all);
+        setLoadFailure(null);
+        return;
+      }
+
       const params = { limit: config.mode === 'adaptive' ? Math.min(config.count * 3, 240) : config.count };
       if (config.subject !== 'All') params.subject = config.subject;
       if (config.examType !== 'CUSTOM') params.exam_type = config.examType;
@@ -855,7 +917,7 @@ function ExamScreen({ config, onFinish }) {
         // fake questions that look identical to a working session.
         const cached = readOfflineCache(cacheKey);
         if (cached?.length) {
-          setQuestions(cached.slice(0, config.count));
+          setQuestions(cached.slice(0, totalWanted));
           setUsingOfflineCache(true);
           setLoadFailure(null);
         } else {
@@ -929,6 +991,8 @@ function ExamScreen({ config, onFinish }) {
           <p style={{ fontSize:13.5, color: isMobile ? '#A0A3B1' : '#475569', lineHeight:1.6, marginBottom:20 }}>
             {isNetwork
               ? "Check your internet connection and try again. If this keeps happening, the server may be temporarily unavailable."
+              : missingSubjects.length
+              ? `No questions are installed yet for ${missingSubjects.join(', ')} under ${config.examType}. Go back and remove ${missingSubjects.length > 1 ? 'them' : 'it'}, or pick different subjects.`
               : `Nothing's been added yet for ${config.subject} under ${config.examType}${config.year && config.year !== 'All Years' ? ` (${config.year})` : ''}. Try a different subject, exam body, or year.`}
           </p>
           <div style={{ display:'flex', gap:10, justifyContent:'center' }}>
@@ -1034,7 +1098,17 @@ function ExamScreen({ config, onFinish }) {
 
       {/* ── SUBJECT TAB ── */}
       <div style={{ background:'#fff', borderBottom:'2px solid #E2E8F0', padding:'0 16px', display:'flex', alignItems:'center', gap:0, flexShrink:0 }}>
-        <div style={{ padding:'10px 20px', borderBottom:'3px solid #2563EB', color:'#2563EB', fontWeight:700, fontSize:13, marginBottom:-2 }}>{config.subject}</div>
+{config.subjects && config.subjects.length > 1 ? (
+          config.subjects.map(sn => {
+            const active = (questions[current]?._subject) === sn;
+            const firstIdx = questions.findIndex(q => q._subject === sn);
+            return (
+              <button key={sn} onClick={() => firstIdx >= 0 && setCurrent(firstIdx)} style={{ padding:'10px 18px', border:'none', background:'none', cursor:'pointer', borderBottom:`3px solid ${active ? '#2563EB' : 'transparent'}`, color: active ? '#2563EB' : '#64748B', fontWeight:700, fontSize:13, marginBottom:-2 }}>{sn}</button>
+            );
+          })
+        ) : (
+          <div style={{ padding:'10px 20px', borderBottom:'3px solid #2563EB', color:'#2563EB', fontWeight:700, fontSize:13, marginBottom:-2 }}>{config.subject}</div>
+        )}
         <div style={{ marginLeft:'auto', padding:'6px 16px', fontSize:12, color:'#64748B' }}>
           {config.examType} {config.year !== 'All Years' ? `· ${config.year}` : ''} · {config.mode.toUpperCase()}
         </div>
@@ -1215,7 +1289,7 @@ function MobileExamScreen({
           <button onClick={() => onFinish({ questions, answers, score:0, total:questions.length, cancelled:true })}
             style={{ background:'none', border:'none', color:'rgba(255,255,255,0.8)', fontSize:18, padding:4, cursor:'pointer', flexShrink:0 }}>←</button>
           <div style={{ flex:1, minWidth:0, textAlign:'center' }}>
-            <div style={{ color:'#fff', fontWeight:800, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{config.subject}</div>
+            <div style={{ color:'#fff', fontWeight:800, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{questions[current]?._subject || config.subject}</div>
             <div style={{ color:'rgba(255,255,255,0.55)', fontSize:10.5 }}>{config.examType} · {config.mode.toUpperCase()}</div>
           </div>
           <button onClick={() => setShowNav(true)} style={{
@@ -1508,6 +1582,37 @@ function ResultsScreen({ result, config, onRetry, onNew }) {
             <button key={id} onClick={()=>setTab(id)} style={{ flex:1, padding:'9px', border:'none', borderRadius:8, cursor:'pointer', background:tab===id?'#2563EB':'transparent', color:tab===id?'#fff':'#64748B', fontFamily:"'Inter',sans-serif", fontWeight:700, fontSize:13, transition:'all 0.15s' }}>{label}</button>
           ))}
         </div>
+
+        {tab==='summary' && (() => {
+          const secs = {};
+          questions.forEach(q => {
+            if (!q._subject) return;
+            const o = secs[q._subject] || (secs[q._subject] = { ok: 0, n: 0 });
+            o.n++;
+            const ua = answers[q.id];
+            if (ua && resolveCorrect(q).map(x => x.toLowerCase().trim()).includes(ua.toLowerCase().trim())) o.ok++;
+          });
+          const rows = Object.entries(secs);
+          if (rows.length < 2) return null;
+          return (
+            <div style={{ background:'#fff', borderRadius:12, padding:'20px', marginBottom:14, boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
+              <div style={{ fontSize:11, fontWeight:700, color:'#94A3B8', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:12 }}>Score by subject</div>
+              {rows.map(([name, o]) => {
+                const p = o.n ? (o.ok / o.n) * 100 : 0;
+                return (
+                  <div key={name} style={{ marginBottom:10 }}>
+                    <div style={{ display:'flex', justifyContent:'space-between', fontSize:13, fontWeight:700, color:'#1E293B', marginBottom:4 }}>
+                      <span>{name}</span><span>{o.ok}/{o.n} · {p.toFixed(0)}%</span>
+                    </div>
+                    <div style={{ height:8, background:'#E2E8F0', borderRadius:6, overflow:'hidden' }}>
+                      <div style={{ width:`${p}%`, height:'100%', background: p >= 50 ? '#16A34A' : '#DC2626' }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {tab==='summary' && (
           <div style={{ background:'#fff', borderRadius:12, padding:'20px', boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
