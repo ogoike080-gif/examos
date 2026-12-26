@@ -126,6 +126,22 @@ const YEARS = ['All Years', ...Array.from({ length: new Date().getFullYear() - 1
 // ── SETUP SCREEN ──────────────────────────────────────────────
 function SetupScreen({ onStart }) {
   const [searchParams] = useSearchParams();
+  // Topics an admin assigned to this student ("Assign Reading"). Silent when
+  // signed out / none / the request fails — the normal setup screen shows.
+  const [assigned, setAssigned] = useState([]);
+  useEffect(() => {
+    axios.get(`${API}/assignments/mine`)
+      .then(r => setAssigned((r.data.assignments || []).filter(a => a.question_count > 0)))
+      .catch(() => {});
+  }, []);
+  const startAssigned = (a) => {
+    axios.post(`${API}/assignments/${a.id}/start`).catch(() => {});
+    onStart({
+      examType: a.exam_body, subject: a.subject_name, year: 'All Years',
+      count: Math.min(30, a.question_count), duration: 30, mode: 'practice',
+      shuffle: true, topicId: a.topic_id, topicName: a.topic_name,
+    });
+  };
   const [examType,  setExamType]  = useState('WAEC');
   const [subject,   setSubject]   = useState(searchParams.get('subject') || 'Mathematics');
   const [year,      setYear]      = useState('All Years');
@@ -207,6 +223,29 @@ function SetupScreen({ onStart }) {
       <div style={{ maxWidth:800, margin:'0 auto', padding:'32px 16px' }}>
         <h1 style={{ fontSize:'1.6rem', fontWeight:800, color:'#1E3A5F', marginBottom:6 }}>Configure Practice Session</h1>
         <p style={{ color:'#64748B', fontSize:14, marginBottom:28 }}>Select your exam, subject, and preferences below</p>
+
+        {assigned.length > 0 && (
+            <div style={{ background:'#fff', borderRadius:16, padding:'16px 20px', marginBottom:16, border:'1px solid #E2E8F0', boxShadow:'0 1px 3px rgba(0,0,0,0.05)' }}>
+              <div style={{ fontWeight:800, fontSize:14, color:'#1E3A5F', marginBottom:10 }}>📌 Assigned to you</div>
+              <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+                {assigned.map(a => (
+                  <div key={a.id} style={{ display:'flex', alignItems:'center', gap:12, padding:'10px 12px', borderRadius:12, background:'#F8FAFC', border:'1px solid #E2E8F0', flexWrap:'wrap' }}>
+                    <div style={{ flex:1, minWidth:180 }}>
+                      <div style={{ fontWeight:700, fontSize:14, color:'#1E293B' }}>{a.topic_name}</div>
+                      <div style={{ fontSize:12, color:'#64748B' }}>
+                        {a.subject_name} · {a.exam_body} · {a.question_count} questions
+                        {a.due_date ? ` · due ${String(a.due_date).slice(0, 10)}` : ''}
+                      </div>
+                      {a.note && <div style={{ fontSize:12, color:'#475569', marginTop:3 }}>“{a.note}”</div>}
+                    </div>
+                    <button onClick={() => startAssigned(a)} style={{ padding:'8px 14px', borderRadius:10, border:'none', cursor:'pointer', background:'#4F6EF7', color:'#fff', fontWeight:700, fontSize:13 }}>
+                      {a.started_at ? 'Practise again' : 'Start'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
         {/* Exam type */}
         <div style={{ background:'#fff', borderRadius:12, padding:'20px', marginBottom:16, boxShadow:'0 1px 4px rgba(0,0,0,0.08)' }}>
@@ -760,6 +799,7 @@ function ExamScreen({ config, onFinish }) {
       if (config.subject !== 'All') params.subject = config.subject;
       if (config.examType !== 'CUSTOM') params.exam_type = config.examType;
       if (config.year !== 'All Years') params.year = config.year;
+      if (config.topicId) params.topic_id = config.topicId; // assigned reading: only this topic's questions
       const res = await axios.get(`${API}/questions`, { params });
       let qs = (res.data.questions || [])
         .map(q => ({ ...q, options: safeParseArray(q.options) }))

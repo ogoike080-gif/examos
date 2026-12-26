@@ -103,6 +103,16 @@ export const analyticsAPI = {
   health: () => axios.get(`${API}/analytics/health`),
 };
 
+// ── READING ASSIGNMENTS ───────────────────────────────────────
+export const assignmentAPI = {
+  options: () => axios.get(`${API}/assignments/options`),
+  create: (data) => axios.post(`${API}/assignments`, data),
+  list: (params) => axios.get(`${API}/assignments`, { params }),
+  remove: (id) => axios.delete(`${API}/assignments/${id}`),
+  mine: () => axios.get(`${API}/assignments/mine`),
+  start: (id) => axios.post(`${API}/assignments/${id}/start`),
+};
+
 // ── CANDIDATES ────────────────────────────────────────────────
 export const candidateAPI = {
   list: (params) => axios.get(`${API}/candidates`, { params }),

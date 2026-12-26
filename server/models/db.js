@@ -692,6 +692,25 @@ async function createSchema() {
     )
   `);
 
+  // Reading assignments — an admin assigns syllabus topics to students
+  // (routes/assignments.js). One row per student + topic.
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS topic_assignments (
+      id VARCHAR(36) PRIMARY KEY,
+      student_id VARCHAR(36) NOT NULL,
+      topic_id VARCHAR(36) NOT NULL,
+      assigned_by VARCHAR(36) NULL,
+      note VARCHAR(500) NULL,
+      due_date DATE NULL,
+      started_at DATETIME NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (topic_id) REFERENCES syllabus_topics(id) ON DELETE CASCADE,
+      UNIQUE KEY uniq_assignment (student_id, topic_id),
+      INDEX idx_assign_student (student_id)
+    )
+  `);
+
   console.log('✅ Exam preparation syllabus schema ready');
 
   // ═══════════════════════════════════════════════════════════════════════

@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import toast from 'react-hot-toast';
 import { candidateAPI, examAPI } from '../../utils/api';
 import Button from '../../components/shared/Button';
+import AssignReadingPanel from './AssignReadingPanel';
 
 const labelS = { display:'block', fontSize:11, fontWeight:700, color:'var(--text-muted)', textTransform:'uppercase', letterSpacing:'0.06em', marginBottom:5 };
 const inputS = { width:'100%', padding:'8px 12px', borderRadius:8, border:'1px solid var(--border-md)', background:'var(--bg-raised)', color:'var(--text-primary)', fontFamily:'var(--font-body)', fontSize:13, outline:'none' };
@@ -261,6 +262,7 @@ export default function CandidatesPage() {
           <TabBtn id="register" label="Register"        icon="+" />
           <TabBtn id="import"   label="Import CSV"      icon="⬆" />
           <TabBtn id="assign"   label="Assign to Exam"  icon="📋" />
+          <TabBtn id="reading"  label="Assign Reading"  icon="📚" />
           <TabBtn id="device"   label="Device Lock"     icon="🔒" />
         </div>
       </div>
@@ -500,6 +502,8 @@ export default function CandidatesPage() {
       )}
 
       {/* ── TAB: DEVICE LOCK ── */}
+      {tab === 'reading' && <AssignReadingPanel classes={classes} />}
+
       {tab === 'device' && (
         <div style={{ maxWidth:600 }}>
           <div style={{ ...cardS, padding:24 }}>

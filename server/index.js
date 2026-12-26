@@ -15,6 +15,7 @@ const authRoutes     = require('./routes/auth');
 const examRoutes     = require('./routes/exams');
 const questionRoutes = require('./routes/questions');
 const candidateRoutes = require('./routes/candidates');
+const assignmentRoutes = require('./routes/assignments');
 const analyticsRoutes = require('./routes/analytics');
 const proctorRoutes  = require('./routes/proctor');
 const subjectRoutes  = require('./routes/subjects');
@@ -86,13 +87,12 @@ function isAllowedOrigin(origin) {
     'http://127.0.0.1:3000',
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-    // A Capacitor-wrapped native app (Android/iOS) serves its bundled web
-    // assets from one of these two fixed origins — neither is a real
-    // website, just how Capacitor's internal WebView identifies itself.
-    // Without these, every API/socket request from the native app gets
-    // silently CORS-blocked even though the request itself is fine.
+    // The Android app (Capacitor) — its WebView loads the bundled frontend
+    // from a local address and sends this as its Origin on every API call.
+    // 'https' is Capacitor's default androidScheme; only add
+    // 'capacitor://localhost' too if capacitor.config explicitly sets
+    // androidScheme: 'capacitor' instead of leaving it at the default.
     'https://localhost',
-    'capacitor://localhost',
   ];
   if (allowed.includes(clean)) return true;
 
@@ -250,6 +250,7 @@ app.use('/api/auth',       authRoutes);
 app.use('/api/exams',      examRoutes);
 app.use('/api/questions',  questionRoutes);
 app.use('/api/candidates', candidateRoutes);
+app.use('/api/assignments', assignmentRoutes);
 app.use('/api/analytics',  analyticsRoutes);
 app.use('/api/proctor',    proctorRoutes);
 app.use('/api/subjects',   subjectRoutes);
