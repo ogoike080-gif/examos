@@ -426,7 +426,7 @@ function SetupScreen({ onStart }) {
 // placeholder-email handling as the full billing page (PaystackPayment.jsx)
 // so a candidate who logged in by name only (no real email on file) still
 // gets prompted for one here, inline, instead of hitting a Paystack error.
-export function FreeTrialPaywall({ onDismiss, examBody }) {
+export function FreeTrialPaywall({ onDismiss, examBody, message }) {
   const { user } = useAuthStore();
   const { pay } = usePaystack();
   // Two very different visitors land here now that "Practice Free" doesn't
@@ -508,10 +508,10 @@ export function FreeTrialPaywall({ onDismiss, examBody }) {
       }}>
         <div style={{ fontSize: 40, marginBottom: 10 }}>🎓</div>
         <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem', fontWeight: 800, marginBottom: 6 }}>
-          That's your 5 free questions!
+          {message ? `Unlock ${examBody && examBody !== 'CUSTOM' ? examBody : 'this exam'}` : "That's your 5 free questions!"}
         </h2>
         <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20, lineHeight: 1.6 }}>
-          Subscribe to keep practicing with unlimited questions, unlimited exams, and full explanations.
+          {message || 'Subscribe to keep practicing with unlimited questions, unlimited exams, and full explanations.'}
         </p>
 
         {isAnonymous && (
@@ -571,6 +571,7 @@ function PracticeEngine({ config, onFinish }) {
   // remaining===0 means these are the last free questions they have.
   const [freeTrial,  setFreeTrial]  = useState(null);
   const [showPaywall,setShowPaywall]= useState(false);
+  const [paywallMsg, setPaywallMsg] = useState(null); // set when a paying student asks for an exam body they haven't unlocked
   // Set instead of silently swapping in fake "Sample question" content
   // (see loadQuestions below) — 'no-content' means the request succeeded
   // but nothing real matched this subject/exam/year combo; 'network-error'
@@ -657,8 +658,9 @@ function PracticeEngine({ config, onFinish }) {
       // would let them "practice" on fake content with no real path to
       // upgrade. This is the in-page equivalent of what a global redirect
       // used to try to do (and broke — see main.jsx for why that's gone).
-      if (err.response?.status === 402 && err.response?.data?.code === 'FREE_LIMIT_REACHED') {
+      if (err.response?.status === 402 && ['FREE_LIMIT_REACHED', 'EXAM_NOT_PURCHASED'].includes(err.response?.data?.code)) {
         setFreeTrial({ remaining: 0, limit: err.response.data.free_limit || 5 });
+        setPaywallMsg(err.response.data.code === 'EXAM_NOT_PURCHASED' ? err.response.data.error : null);
         setShowPaywall(true);
         setQuestions([]);
       } else {
@@ -720,7 +722,7 @@ function PracticeEngine({ config, onFinish }) {
   if (!loading && questions.length === 0 && showPaywall) {
     return (
       <div style={{ minHeight:'100dvh', background:'var(--bg-base)' }}>
-        <FreeTrialPaywall onDismiss={() => window.history.back()} examBody={config.examType} />
+        <FreeTrialPaywall onDismiss={() => window.history.back()} examBody={config.examType} message={paywallMsg} />
       </div>
     );
   }
@@ -930,7 +932,7 @@ function PracticeEngine({ config, onFinish }) {
 
       {showCalc && <Calculator onClose={() => setShowCalc(false)} />}
       {showPaywall && (
-        <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} />
+        <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} message={paywallMsg} />
       )}
     </div>
   );

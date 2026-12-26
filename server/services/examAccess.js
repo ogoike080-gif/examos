@@ -106,4 +106,17 @@ async function listUnlockedExamBodies(db, userId) {
   }
 }
 
-module.exports = { isSchoolEnrolled, hasExamAccess, grantExamUnlock, listUnlockedExamBodies, ensureExamUnlocksTable };
+// True if this user has EVER bought a per-exam unlock (even one that has
+// since expired). Such a user is a paying customer and is held to the exam
+// bodies they pay for — they no longer get free-trial peeks at the others.
+async function hasEverPurchasedExam(db, userId) {
+  try {
+    await ensureExamUnlocksTable(db);
+    const [rows] = await db.execute('SELECT 1 FROM exam_unlocks WHERE user_id=? LIMIT 1', [userId]);
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { hasEverPurchasedExam, isSchoolEnrolled, hasExamAccess, grantExamUnlock, listUnlockedExamBodies, ensureExamUnlocksTable };

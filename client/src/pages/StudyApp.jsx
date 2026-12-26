@@ -708,6 +708,7 @@ function ExamScreen({ config, onFinish }) {
   // as PracticeMode.jsx's own engine.
   const [freeTrial,  setFreeTrial]  = useState(null);
   const [showPaywall,setShowPaywall]= useState(false);
+  const [paywallMsg, setPaywallMsg] = useState(null); // set when a paying student asks for an exam body they haven't unlocked
   // Set instead of silently swapping in fake "[Demo] ... Question" content
   // (see loadQuestions below, and PracticeMode.jsx's identical fix) —
   // 'no-content' means the request succeeded but nothing real matched this
@@ -905,8 +906,9 @@ function ExamScreen({ config, onFinish }) {
       // questions, which would let them "practice" with no real path to
       // upgrade. This is the in-page equivalent of what a global redirect
       // used to try to do (and broke — see main.jsx for why that's gone).
-      if (err.response?.status === 402 && err.response?.data?.code === 'FREE_LIMIT_REACHED') {
+      if (err.response?.status === 402 && ['FREE_LIMIT_REACHED', 'EXAM_NOT_PURCHASED'].includes(err.response?.data?.code)) {
         setFreeTrial({ remaining: 0, limit: err.response.data.free_limit || 5 });
+        setPaywallMsg(err.response.data.code === 'EXAM_NOT_PURCHASED' ? err.response.data.error : null);
         setShowPaywall(true);
         setQuestions([]);
       } else {
@@ -970,7 +972,7 @@ function ExamScreen({ config, onFinish }) {
   if (questions.length === 0 && showPaywall) {
     return (
       <div className={isMobile ? 'cinematic-bg' : ''} style={{ minHeight:'100dvh', backgroundColor: isMobile ? '#04060E' : '#F0F4F8' }}>
-        <FreeTrialPaywall onDismiss={() => window.history.back()} examBody={config.examType} />
+        <FreeTrialPaywall onDismiss={() => window.history.back()} examBody={config.examType} message={paywallMsg} />
       </div>
     );
   }
@@ -1042,7 +1044,7 @@ function ExamScreen({ config, onFinish }) {
           setRevealed={setRevealed} onFinish={onFinish} submittedRef={submittedRef}
           paletteStatus={paletteStatus}
         />
-        {showPaywall && <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} />}
+        {showPaywall && <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} message={paywallMsg} />}
       </>
     );
   }
@@ -1235,7 +1237,7 @@ function ExamScreen({ config, onFinish }) {
       </div>
 
       {showCalc && <SimpleCalc onClose={() => setShowCalc(false)} />}
-      {showPaywall && <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} />}
+      {showPaywall && <FreeTrialPaywall onDismiss={() => setShowPaywall(false)} examBody={config.examType} message={paywallMsg} />}
       <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
     </div>
   );

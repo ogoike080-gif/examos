@@ -8,7 +8,7 @@ const { authenticate, optionalAuthenticate, authorize } = require('../middleware
 const { generateQuestionsWithAI, extractQuestionsFromImage, explainAnswer, parseGeminiError, EXPLANATION_BLOCKED_MARKER, solveObjectiveQuestion } = require('../ai/questionGenerator');
 const { cleanMathNotation, cleanQuestionFields } = require('../utils/mathNotation');
 const { FREE_QUESTION_LIMIT, getRemainingQuota, consumeQuota } = require('../services/freeTrial');
-const { isSchoolEnrolled, hasExamAccess } = require('../services/examAccess');
+const { isSchoolEnrolled, hasExamAccess, hasEverPurchasedExam, listUnlockedExamBodies } = require('../services/examAccess');
 const AdmZip = require('adm-zip');
 const sharp = require('sharp');
 
@@ -382,6 +382,13 @@ router.get('/', optionalAuthenticate, async (req, res) => {
     // institution already paid, same as before this feature existed.
     let effectiveLimit = limitNum;
     let freeTrial = null;
+    // "Stick to what you paid for": a self-pay candidate who has bought an
+    // exam (say WAEC) can practise WAEC only — not JAMB, nursing or anything
+    // else — until they pay for that one too. No free-trial peeks either.
+    // When they ask without naming an exam body, results are limited to the
+    // bodies they currently hold. Set inside the gate below.
+    let restrictToBodies = null;
+    let paidCustomerRestricted = false;
     const isAnonymous = !req.user;
     const anonId = req.headers['x-anon-id'];
     const isSelfPayCandidate = !!req.user && req.user.role === 'candidate' && !isSchoolEnrolled(req.user);
@@ -392,7 +399,36 @@ router.get('/', optionalAuthenticate, async (req, res) => {
     // to demo questions — one gate bug broke the whole endpoint for
     // everyone, paid or not, anonymous or not.
     try {
-      if (isAnonymous || isSelfPayCandidate) {
+      if (isSelfPayCandidate && await hasEverPurchasedExam(db, req.user.id)) {
+        const fullAccess = await hasExamAccess(db, req.user, null); // true only for a flat 'school' plan
+        if (!fullAccess) {
+          paidCustomerRestricted = true;
+          const active = await listUnlockedExamBodies(db, req.user.id);
+          const activeCodes = active.map(r => String(r.exam_body).toUpperCase());
+          const wanted = exam_type && exam_type !== 'CUSTOM' ? String(exam_type).toUpperCase() : null;
+          if (wanted) {
+            if (!activeCodes.includes(wanted)) {
+              return res.status(402).json({
+                error: activeCodes.length
+                  ? `Your access is for ${activeCodes.join(' and ')}. To practise ${wanted} you need to unlock it separately.`
+                  : `Your access has expired. Renew it, or unlock ${wanted}, to keep practising.`,
+                code: 'EXAM_NOT_PURCHASED',
+                exam_body: wanted,
+                unlocked: activeCodes,
+              });
+            }
+          } else {
+            if (!activeCodes.length) {
+              return res.status(402).json({
+                error: 'Your access has expired. Renew it to keep practising.',
+                code: 'EXAM_NOT_PURCHASED', exam_body: null, unlocked: [],
+              });
+            }
+            restrictToBodies = activeCodes;
+          }
+        }
+      }
+      if ((isAnonymous || isSelfPayCandidate) && !paidCustomerRestricted) {
         const alreadyUnlocked = isSelfPayCandidate
           ? await hasExamAccess(db, req.user, exam_type)
           : false;
@@ -456,6 +492,12 @@ router.get('/', optionalAuthenticate, async (req, res) => {
     if (exam_type && exam_type !== 'CUSTOM') {
       where += ' AND (q.exam_body = ? OR JSON_CONTAINS(q.exam_types, ?))';
       params.push(exam_type, JSON.stringify(exam_type));
+    }
+    if (restrictToBodies && restrictToBodies.length) {
+      const parts = [`q.exam_body IN (${restrictToBodies.map(() => '?').join(',')})`];
+      params.push(...restrictToBodies);
+      restrictToBodies.forEach(b => { parts.push('JSON_CONTAINS(q.exam_types, ?)'); params.push(JSON.stringify(b)); });
+      where += ` AND (${parts.join(' OR ')})`;
     }
     if (paper_type && paper_type !== 'All') { where += ' AND q.paper_type = ?'; params.push(paper_type); }
     if (year && year !== 'All Years' && year !== 'All') { where += ' AND JSON_CONTAINS(q.tags, ?)'; params.push(JSON.stringify(String(year))); }
