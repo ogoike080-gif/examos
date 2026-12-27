@@ -45,22 +45,11 @@ const SUBJECTS = [
   { name:'Agricultural Science',icon:'🌾', color:'#84CC16' },
 ];
 
-// Is a student already signed in on this browser/app?
-function hasSession() {
-  try {
-    const raw = localStorage.getItem('examos-auth');
-    return !!(raw && JSON.parse(raw)?.state?.token);
-  } catch (e) { return false; }
-}
-
 export default function LandingPage() {
   const navigate = useNavigate();
-  // Signed in -> straight to practice. Not signed in (or not paid on this
-  // browser) -> straight to login, then back to where they were going.
-  const goPractice = (path = '/study') => {
-    if (hasSession()) navigate(path);
-    else navigate('/login', { state: { from: path } });
-  };
+  // Everyone goes straight to practice. Guests get the free trial there
+  // (5 questions), then the payment page; login comes after payment.
+  const goPractice = (path = '/study') => navigate(path);
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
