@@ -130,6 +130,8 @@ function SetupScreen({ onStart }) {
   // signed out / none / the request fails — the normal setup screen shows.
   const [assigned, setAssigned] = useState([]);
   useEffect(() => {
+    // Guests (free trial) have no session: don't even ask.
+    if (!axios.defaults.headers.common['Authorization']) return;
     axios.get(`${API}/assignments/mine`)
       .then(r => setAssigned((r.data.assignments || []).filter(a => a.question_count > 0)))
       .catch(() => {});

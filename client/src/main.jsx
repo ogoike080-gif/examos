@@ -62,8 +62,11 @@ axios.interceptors.response.use(
     }
     if (error.response?.status === 401) {
       const url = error.config?.url || '';
+      // A guest on the free trial has no session, so a 401 for them must NOT
+      // bounce to /login. Only end a session that actually existed.
+      const hadSession = !!(error.config?.headers?.Authorization || axios.defaults.headers.common['Authorization']);
       // Don't redirect if the login call itself failed
-      if (!url.includes('/auth/login')) {
+      if (hadSession && !url.includes('/auth/login')) {
         localStorage.removeItem('examos-auth');
         delete axios.defaults.headers.common['Authorization'];
         window.location.href = '/login';
