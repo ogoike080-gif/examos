@@ -45,8 +45,22 @@ const SUBJECTS = [
   { name:'Agricultural Science',icon:'🌾', color:'#84CC16' },
 ];
 
+// Is a student already signed in on this browser/app?
+function hasSession() {
+  try {
+    const raw = localStorage.getItem('examos-auth');
+    return !!(raw && JSON.parse(raw)?.state?.token);
+  } catch (e) { return false; }
+}
+
 export default function LandingPage() {
   const navigate = useNavigate();
+  // Signed in -> straight to practice. Not signed in (or not paid on this
+  // browser) -> straight to login, then back to where they were going.
+  const goPractice = (path = '/study') => {
+    if (hasSession()) navigate(path);
+    else navigate('/login', { state: { from: path } });
+  };
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -75,7 +89,7 @@ export default function LandingPage() {
           <span style={{ fontSize:10, background:'var(--brand-dim)', color:'var(--brand-light)', padding:'2px 8px', borderRadius:'var(--r-full)', fontWeight:700, letterSpacing:'0.04em' }}>2.0</span>
         </div>
         <div style={{ display:'flex', alignItems:'center', gap:10 }}>
-          <button onClick={() => navigate('/study')} className="btn btn-ghost btn-sm" style={{ fontSize:13 }}>Practice Free</button>
+          <button onClick={() => goPractice('/study')} className="btn btn-ghost btn-sm" style={{ fontSize:13 }}>Practice Free</button>
           <ThemeToggle size="sm" />
           <button onClick={() => navigate('/login')} className="btn btn-primary btn-sm">Login</button>
         </div>
@@ -114,7 +128,7 @@ export default function LandingPage() {
           </p>
 
           <div style={{ display:'flex', gap:12, justifyContent:'center', flexWrap:'wrap', marginBottom:48 }}>
-            <button onClick={() => navigate('/study')} className="btn btn-primary btn-xl" style={{ fontSize:16, gap:10 }}>
+            <button onClick={() => goPractice('/study')} className="btn btn-primary btn-xl" style={{ fontSize:16, gap:10 }}>
               🎯 Start Practicing Free
             </button>
             <button onClick={() => navigate('/login')} className="btn btn-secondary btn-xl" style={{ fontSize:16 }}>
@@ -143,7 +157,7 @@ export default function LandingPage() {
           </div>
           <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(160px,1fr))', gap:12 }}>
             {SUBJECTS.map(sub => (
-              <button key={sub.name} onClick={() => navigate(`/practice?subject=${encodeURIComponent(sub.name)}`)}
+              <button key={sub.name} onClick={() => goPractice(`/practice?subject=${encodeURIComponent(sub.name)}`)}
                 style={{
                   background:'var(--bg-raised)', border:'1px solid var(--border)',
                   borderRadius:'var(--r-xl)', padding:'20px 16px', textAlign:'center',
@@ -215,7 +229,7 @@ export default function LandingPage() {
             Join thousands of Nigerian students already using StudyNavo to prepare smarter and score higher.
           </p>
           <div style={{ display:'flex', gap:12, justifyContent:'center', flexWrap:'wrap' }}>
-            <button onClick={() => navigate('/study')} style={{ padding:'14px 32px', borderRadius:'var(--r-lg)', background:'#fff', color:'var(--brand-dark)', border:'none', fontWeight:800, fontSize:15, cursor:'pointer', fontFamily:'var(--font-body)', transition:'all 0.15s' }}
+            <button onClick={() => goPractice('/study')} style={{ padding:'14px 32px', borderRadius:'var(--r-lg)', background:'#fff', color:'var(--brand-dark)', border:'none', fontWeight:800, fontSize:15, cursor:'pointer', fontFamily:'var(--font-body)', transition:'all 0.15s' }}
               onMouseOver={e => e.currentTarget.style.transform='translateY(-2px)'}
               onMouseOut={e => e.currentTarget.style.transform=''}
             >Start Free Practice →</button>

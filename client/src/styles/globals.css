@@ -195,7 +195,7 @@ html {
   content: '';
   position: fixed; inset: 0; z-index: -2; pointer-events: none;
   background-image: var(--cinematic-layers);
-  animation: cinematic-breathe 16s ease-in-out infinite alternate;
+  animation: cinematic-breathe 9s ease-in-out infinite alternate;
 }
 .cinematic-bg::after,
 :root:not([data-theme="light"]) .cinematic-themed::after {
@@ -207,8 +207,8 @@ html {
   mix-blend-mode: overlay;
 }
 @keyframes cinematic-breathe {
-  from { opacity: 0.88; transform: scale(1); }
-  to   { opacity: 1;    transform: scale(1.04); }
+  from { opacity: 0.80; transform: scale(1);    }
+  to   { opacity: 1;    transform: scale(1.10); }
 }
 @media (prefers-reduced-motion: reduce) {
   .cinematic-bg::before,
@@ -878,3 +878,26 @@ tr:hover td { background: var(--bg-raised); }
 .inset-0 { inset: 0; }
 .z-10 { z-index: 10; }
 .z-50 { z-index: 50; }
+
+/* ── ANIMATED BACKDROP: slow drifting light orbs (dark mode) ──
+   Three soft colour blooms drift and pulse behind everything. Pure CSS,
+   GPU-friendly (transform/opacity only), switched off for reduced-motion. */
+:root:not([data-theme="light"]) body::before,
+.cinematic-bg > .orb-layer {
+  content: '';
+  position: fixed; inset: -25%; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(38% 34% at 20% 25%, rgba(255,150,60,0.20), transparent 70%),
+    radial-gradient(42% 38% at 80% 30%, rgba(30,115,225,0.26), transparent 70%),
+    radial-gradient(40% 36% at 50% 85%, rgba(20,184,166,0.18), transparent 70%);
+  animation: orb-drift 22s ease-in-out infinite alternate;
+  will-change: transform;
+}
+@keyframes orb-drift {
+  0%   { transform: translate3d(-6%, -4%, 0) rotate(0deg)   scale(1);    opacity: .85; }
+  50%  { transform: translate3d( 5%,  6%, 0) rotate(8deg)   scale(1.12); opacity: 1;   }
+  100% { transform: translate3d( 7%, -5%, 0) rotate(-6deg)  scale(1.05); opacity: .9;  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-theme="light"]) body::before { animation: none; }
+}
