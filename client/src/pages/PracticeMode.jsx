@@ -7,7 +7,7 @@ import MathText from '../components/MathText';
 import ExplanationBox from '../components/ExplanationBox';
 import { usePaystack, isRealEmail } from './candidate/PaystackPayment';
 import { useAuthStore } from '../store';
-import { syllabusAPI, subjectAPI } from '../utils/api';
+import { syllabusAPI, subjectAPI, reportPracticeResult } from '../utils/api';
 
 // Same env-aware pattern as utils/api.js — this file makes its own
 // direct axios calls instead of going through that shared wrapper, so it
@@ -1066,7 +1066,7 @@ export default function PracticeMode() {
   const [result, setResult] = useState(null);
 
   if (phase === 'setup') return <SetupScreen onStart={cfg => { setConfig(cfg); setPhase('exam'); }} />;
-  if (phase === 'exam')  return <PracticeEngine config={config} onFinish={r => { setResult(r); setPhase('results'); }} />;
+  if (phase === 'exam')  return <PracticeEngine config={config} onFinish={r => { setResult(r); setPhase('results'); reportPracticeResult(r, config); }} />;
   if (phase === 'results') return <ResultsScreen result={result} config={config} onRetry={() => setPhase('exam')} onNew={() => { setConfig(null); setPhase('setup'); }} />;
   return null;
 }

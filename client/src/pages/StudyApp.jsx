@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { readOfflineCache, writeOfflineCache } from '../utils/offlineCache';
-import { questionAPI, syllabusAPI, subjectAPI } from '../utils/api';
+import { questionAPI, syllabusAPI, subjectAPI, reportPracticeResult } from '../utils/api';
 import MathText from '../components/MathText';
 import ExplanationBox from '../components/ExplanationBox';
 import { FreeTrialPaywall } from './PracticeMode';
@@ -1679,7 +1679,7 @@ export default function StudyApp() {
   const [result, setResult] = useState(null);
 
   if (phase==='setup')   return <SetupScreen onStart={cfg => { setConfig(cfg); setPhase('exam'); }} />;
-  if (phase==='exam')    return <ExamScreen config={config} onFinish={r => { setResult(r); setPhase('results'); }} />;
+  if (phase==='exam')    return <ExamScreen config={config} onFinish={r => { setResult(r); setPhase('results'); reportPracticeResult(r, config); }} />;
   if (phase==='results') return <ResultsScreen result={result} config={config} onRetry={()=>setPhase('exam')} onNew={()=>{ setConfig(null); setPhase('setup'); }} />;
   return null;
 }

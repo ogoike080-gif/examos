@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 
-const API = '/api';
+// Same env-aware pattern as utils/api.js — this file makes its own
+// direct axios calls instead of going through that shared wrapper, so it
+// needs its own copy of this fallback. A bare '/api' resolves relative to
+// wherever the page is loaded from: on the real website that's the same
+// origin as the server, so it works — but inside the packaged Android app
+// (Capacitor), the page loads from a local address with no server behind
+// it at all, so every request here was silently hitting nothing.
+const API = import.meta.env.VITE_API_URL || '/api';
 
 // ── XP & Level System ────────────────────────────────────────
 export function calcLevel(xp) {
@@ -367,7 +374,7 @@ export function StudentProfile() {
               <h3 style={{ fontSize:'0.9rem' }}>Recent Performance</h3>
             </div>
             {(profile?.recent_exams || []).length === 0 ? (
-              <div style={{ padding:'24px', textAlign:'center', color:'var(--text-muted)', fontSize:13 }}>Complete exams to see your history here.</div>
+              <div style={{ padding:'24px', textAlign:'center', color:'var(--text-muted)', fontSize:13 }}>Finish a practice session or exam to see your history here.</div>
             ) : (
               (profile?.recent_exams || []).map((e, i) => {
                 const pct = parseFloat(e.percentage || 0);

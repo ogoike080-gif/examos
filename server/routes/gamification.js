@@ -52,6 +52,36 @@ async function ensureGamTables(db) {
       UNIQUE KEY unique_badge (user_id, badge_id)
     )
   `);
+  // Study / Practice sessions (the free-standing /study and /practice pages do
+  // NOT create exam_sessions, so they were invisible to the profile).
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS practice_results (
+      id VARCHAR(36) PRIMARY KEY,
+      user_id VARCHAR(36) NOT NULL,
+      subject VARCHAR(255),
+      exam_type VARCHAR(50),
+      mode VARCHAR(20),
+      total INT NOT NULL,
+      correct INT NOT NULL,
+      percentage DECIMAL(5,2) NOT NULL,
+      xp_awarded INT DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_pr_user (user_id, created_at)
+    )
+  `);
+}
+
+// Combined numbers (formal exams + practice sessions) for one student.
+async function combinedTotals(db, userId) {
+  const [[e]] = await db.execute(
+    `SELECT COUNT(*) n, COALESCE(SUM(percentage),0) sum_pct
+       FROM exam_sessions WHERE candidate_id=? AND status='submitted'`, [userId]);
+  const [[p]] = await db.execute(
+    `SELECT COUNT(*) n, COALESCE(SUM(percentage),0) sum_pct
+       FROM practice_results WHERE user_id=?`, [userId]);
+  const n = Number(e.n) + Number(p.n);
+  const sum = parseFloat(e.sum_pct) + parseFloat(p.sum_pct);
+  return { n, avg: n ? sum / n : 0, practice_n: Number(p.n) };
 }
 
 // ── Award XP to a user ───────────────────────────────────────
@@ -223,6 +253,80 @@ router.post('/on-submit', authenticate, async (req, res) => {
   }
 });
 
+// ── POST /api/gamification/record-practice ───────────────────
+// Called when a signed-in student finishes a Study/Practice session.
+// Body: { subject, exam_type, mode, total, correct, time_left_pct? }
+const PRACTICE_DAILY_XP_CAP = 300;   // stops XP farming by repeating tiny sessions
+router.post('/record-practice', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureGamTables(db);
+    const userId = req.user.id;
+    if (req.user.role !== 'candidate') return res.json({ recorded: false });
+
+    const total   = Math.max(0, Math.min(500, parseInt(req.body.total, 10) || 0));
+    const correct = Math.max(0, Math.min(total, parseInt(req.body.correct, 10) || 0));
+    if (total < 3) return res.json({ recorded: false, reason: 'too_short' });
+    const pct = Math.round((correct / total) * 10000) / 100;
+    const subject  = String(req.body.subject || 'Practice').slice(0, 250);
+    const examType = String(req.body.exam_type || '').slice(0, 50);
+    const mode     = String(req.body.mode || 'practice').slice(0, 20);
+
+    await db.execute('INSERT IGNORE INTO user_xp (id, user_id, xp) VALUES (?,?,0)', [uuidv4(), userId]);
+
+    // XP for this session (smaller than a formal exam), capped per day.
+    let xp = XP_REWARDS.exam_submitted;                      // finished a session
+    if (pct >= 50) xp += 30;                                 // passed
+    if (pct >= 100) xp += XP_REWARDS.score_100;
+    else if (pct >= 90) xp += XP_REWARDS.score_90_plus;
+    const [[today]] = await db.execute(
+      `SELECT COALESCE(SUM(xp_awarded),0) used FROM practice_results
+        WHERE user_id=? AND created_at >= CURDATE()`, [userId]);
+    xp = Math.max(0, Math.min(xp, PRACTICE_DAILY_XP_CAP - parseFloat(today.used)));
+
+    // Best earlier score in the same subject (for the "improver" badge)
+    const [[prev]] = await db.execute(
+      'SELECT MAX(percentage) best FROM practice_results WHERE user_id=? AND subject=?', [userId, subject]);
+
+    await db.execute(
+      `INSERT INTO practice_results (id, user_id, subject, exam_type, mode, total, correct, percentage, xp_awarded)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [uuidv4(), userId, subject, examType, mode, total, correct, pct, xp]);
+    if (xp > 0) await awardXP(db, userId, xp);
+
+    const streak = await updateStreak(db, userId);
+    const streakBonus = { 7: XP_REWARDS.streak_7, 14: XP_REWARDS.streak_14, 30: XP_REWARDS.streak_30 }[streak];
+    if (streakBonus) { await awardXP(db, userId, streakBonus); xp += streakBonus; }
+
+    // Pass streak across the latest practice sessions
+    const [last] = await db.execute(
+      'SELECT percentage FROM practice_results WHERE user_id=? ORDER BY created_at DESC LIMIT 10', [userId]);
+    let passStreak = 0;
+    for (const r of last) { if (parseFloat(r.percentage) >= 50) passStreak++; else break; }
+
+    const comb = await combinedTotals(db, userId);
+    const lagosHour = (new Date().getUTCHours() + 1) % 24;       // Nigeria is UTC+1
+    const newBadges = await checkBadges(db, userId, {
+      total_exams: comb.n,
+      avg_score: comb.avg,
+      latest_score: pct,
+      pass_streak: passStreak,
+      improved: prev.best !== null && pct > parseFloat(prev.best || 0),
+      exam_hour: lagosHour,
+      time_left_pct: Math.max(0, Math.min(100, parseFloat(req.body.time_left_pct) || 0)),
+    });
+
+    const [[xpRow]] = await db.execute('SELECT xp, streak FROM user_xp WHERE user_id=?', [userId]);
+    res.json({
+      recorded: true, percentage: pct, xp_awarded: xp, new_badges: newBadges,
+      total_xp: xpRow?.xp || 0, streak: xpRow?.streak || 0,
+    });
+  } catch (err) {
+    console.error('record-practice error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ── GET /api/gamification/profile ────────────────────────────
 router.get('/profile', authenticate, async (req, res) => {
   try {
@@ -236,11 +340,8 @@ router.get('/profile', authenticate, async (req, res) => {
     const [[xpRow]] = await db.execute('SELECT * FROM user_xp WHERE user_id=?', [userId]);
     const [badges] = await db.execute('SELECT * FROM user_badges WHERE user_id=? ORDER BY earned_at DESC', [userId]);
 
-    const [[stats]] = await db.execute(`
-      SELECT COUNT(*) as exams_taken,
-             COALESCE(AVG(percentage),0) as avg_score
-      FROM exam_sessions WHERE candidate_id=? AND status='submitted'
-    `, [userId]);
+    const comb = await combinedTotals(db, userId);
+    const stats = { exams_taken: comb.n, avg_score: comb.avg };
 
     const [recentExams] = await db.execute(`
       SELECT es.score, es.percentage, es.submitted_at, e.title, e.total_marks as exam_total
@@ -249,10 +350,21 @@ router.get('/profile', authenticate, async (req, res) => {
       ORDER BY es.submitted_at DESC LIMIT 5
     `, [userId]);
 
+    // Practice sessions appear in Recent Performance alongside formal exams
+    const [recentPractice] = await db.execute(`
+      SELECT correct AS score, percentage, created_at AS submitted_at,
+             CONCAT(subject, ' (Practice)') AS title, total AS exam_total
+      FROM practice_results WHERE user_id=? ORDER BY created_at DESC LIMIT 5
+    `, [userId]);
+    const recent = [...recentExams, ...recentPractice]
+      .sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at))
+      .slice(0, 5);
+
     // Leaderboard top 10
     const [leaderboard] = await db.execute(`
       SELECT u.id, u.full_name, u.class_name, ux.xp,
-             (SELECT COUNT(*) FROM exam_sessions es WHERE es.candidate_id=u.id AND es.status='submitted') as exams_taken
+             (SELECT COUNT(*) FROM exam_sessions es WHERE es.candidate_id=u.id AND es.status='submitted')
+             + (SELECT COUNT(*) FROM practice_results pr WHERE pr.user_id=u.id) as exams_taken
       FROM users u
       LEFT JOIN user_xp ux ON ux.user_id=u.id
       WHERE u.role='candidate' AND u.is_active=TRUE
@@ -269,7 +381,7 @@ router.get('/profile', authenticate, async (req, res) => {
       badges,
       exams_taken: stats.exams_taken,
       avg_score: parseFloat(stats.avg_score || 0),
-      recent_exams: recentExams,
+      recent_exams: recent,
       leaderboard,
     });
   } catch (err) {
@@ -291,7 +403,8 @@ router.get('/leaderboard', authenticate, async (req, res) => {
 
     const [rows] = await db.execute(`
       SELECT u.id, u.full_name, u.class_name, COALESCE(ux.xp,0) as xp,
-             (SELECT COUNT(*) FROM exam_sessions es WHERE es.candidate_id=u.id AND es.status='submitted') as exams_taken,
+             (SELECT COUNT(*) FROM exam_sessions es WHERE es.candidate_id=u.id AND es.status='submitted')
+             + (SELECT COUNT(*) FROM practice_results pr WHERE pr.user_id=u.id) as exams_taken,
              COALESCE(ux.streak,0) as streak
       FROM users u LEFT JOIN user_xp ux ON ux.user_id=u.id
       WHERE ${where}

@@ -1,4 +1,5 @@
 import axios from 'axios';
+import toast from 'react-hot-toast';
 
 const API = import.meta.env.VITE_API_URL || '/api';
 
@@ -290,3 +291,27 @@ export const settingsAPI = {
   get: () => axios.get(`${API}/settings`),
   update: (data) => axios.put(`${API}/settings`, data),
 };
+
+// ── PROFILE PROGRESS (XP / streak / badges from Study + Practice) ─────────
+export const gamificationAPI = {
+  recordPractice: (data) => axios.post(`${API}/gamification/record-practice`, data),
+};
+
+// Call when a Study/Practice session finishes. Silent for guests (free trial)
+// and cancelled sessions; for signed-in students it saves the result to their
+// profile and shows a small "+XP / new badge" toast.
+export function reportPracticeResult(result, config) {
+  if (!result || result.cancelled) return Promise.resolve(null);
+  if (!axios.defaults.headers.common['Authorization']) return Promise.resolve(null);
+  return gamificationAPI.recordPractice({
+    subject: config?.subject, exam_type: config?.examType, mode: config?.mode,
+    total: result.total, correct: result.score,
+  }).then(r => {
+    const d = r.data || {};
+    if (d.recorded) {
+      if (d.xp_awarded > 0) toast.success(`+${d.xp_awarded} XP saved to your profile`);
+      (d.new_badges || []).forEach(() => toast.success('🏅 New badge unlocked! See your Profile'));
+    }
+    return d;
+  }).catch(() => null);
+}

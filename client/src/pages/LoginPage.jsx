@@ -5,7 +5,14 @@ import axios from 'axios';
 import { useAuthStore } from '../store';
 import { ThemeToggle } from '../components/ThemeProvider';
 
-const API = '/api';
+// Same env-aware pattern as utils/api.js — this file makes its own
+// direct axios calls instead of going through that shared wrapper, so it
+// needs its own copy of this fallback. A bare '/api' resolves relative to
+// wherever the page is loaded from: on the real website that's the same
+// origin as the server, so it works — but inside the packaged Android app
+// (Capacitor), the page loads from a local address with no server behind
+// it at all, so every request here was silently hitting nothing.
+const API = import.meta.env.VITE_API_URL || '/api';
 
 export default function LoginPage() {
   const navigate = useNavigate();
@@ -190,6 +197,12 @@ export default function LoginPage() {
                     {loading ? <><span className="spinner"/> Signing in...</> : 'Start Exam →'}
                   </button>
                 </form>
+                <div style={{ textAlign:'center', marginTop:14 }}>
+                  <button type="button" onClick={() => navigate('/study')}
+                    style={{ background:'none', border:'none', color:'var(--brand)', fontWeight:700, fontSize:14, cursor:'pointer', fontFamily:'inherit' }}>
+                    🎯 Not registered? Try 5 questions free →
+                  </button>
+                </div>
               </div>
 
               <div style={{ textAlign:'center', marginTop:20 }}>
