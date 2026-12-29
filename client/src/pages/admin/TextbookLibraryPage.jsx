@@ -185,8 +185,9 @@ function AIPanel({ book, chapters }) {
       try {
         const r = await textbookAPI.prepareStatus(book.id);
         if (stop) return;
-        setJob(prev => { if (prev?.status === 'running' && r.data.job.status !== 'running') load(); return r.data.job; });
+        setJob(prev => { if (prev && prev.status !== 'done' && r.data.job.status === 'done') load(); return r.data.job; });
         if (r.data.job.status === 'running') timer = setTimeout(tick, 4000);
+        else if (r.data.job.status === 'waiting') timer = setTimeout(tick, 30000);
       } catch { /* ignore */ }
     };
     tick();
@@ -200,7 +201,9 @@ function AIPanel({ book, chapters }) {
       const poll = async () => {
         const st = await textbookAPI.prepareStatus(book.id);
         setJob(st.data.job);
-        if (st.data.job.status === 'running') setTimeout(poll, 4000); else load();
+        if (st.data.job.status === 'running') setTimeout(poll, 4000);
+        else if (st.data.job.status === 'waiting') setTimeout(poll, 30000);
+        else load();
       };
       setTimeout(poll, 4000);
     } catch (e) { toast.error(e.response?.data?.error || 'Could not start'); }
@@ -271,6 +274,12 @@ function AIPanel({ book, chapters }) {
         {job && job.status !== 'idle' && (
           <div style={{ marginTop: 10, fontSize: 12.5 }}>
             {job.status === 'running' && <p style={{ color: 'var(--text-secondary)' }}>⏳ {job.step} (you can leave this page; it keeps running)</p>}
+            {job.status === 'waiting' && (
+              <p style={{ color: 'var(--warning)', fontWeight: 700 }}>
+                ⏳ The AI limit was reached. This will finish by itself around {job.waiting_until ? new Date(job.waiting_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'later'}.
+                {job.summary ? ' The summary is already done.' : ''} You can leave this page.
+              </p>
+            )}
             {job.status === 'done' && (
               <p style={{ color: 'var(--success)', fontWeight: 700 }}>
                 ✅ Done{job.summary ? ' · summary ready' : ''}{job.questions ? ` · ${job.questions} question${job.questions !== 1 ? 's' : ''}` : ''}{job.publish ? ' · published to students' : ' · saved as drafts'}

@@ -1264,10 +1264,25 @@ function normForMatch(t) { return String(t || '').toLowerCase().replace(/[^\p{L}
 async function summarizeTextbook({ title, author, text, scopeLabel }) {
   const body = squashText(text);
   if (body.length < 400) throw new Error('NO_TEXT');
-  const PART = 40000, MAX_PARTS = 8;
+  const PART = 90000, MAX_PARTS = 4;      // big parts = few requests (the model reads ~25k tokens per part)
   const nParts = Math.min(MAX_PARTS, Math.max(1, Math.ceil(body.length / PART)));
   const size = Math.ceil(body.length / nParts);
   const notes = [];
+
+  // Short enough to read in one go: a single request, no separate notes step.
+  if (nParts === 1) {
+    const one = await textbookGen(
+`Write a clear study summary of "${title}"${author ? ` by ${author}` : ''}${scopeLabel ? ` (${scopeLabel})` : ''} for a Nigerian secondary-school / exam-preparation student, using ONLY the text below.
+
+If it is a novel or play, use these headings: Overview, Setting, Main Characters (one line each), Plot in Brief (in order), Themes, Style and Language, What Examiners Usually Ask.
+If it is a textbook or notes, use: Overview, Key Concepts (bulleted), Important Definitions/Formulas, How It Is Examined.
+
+Rules: simple English; paraphrase, never quote more than a short phrase; do not invent anything not in the text; omit a heading the text doesn't support. Plain text with the headings on their own lines.
+
+TEXT:
+${body}`);
+    return { summary: one.trim(), partsRead: 1, partsSkipped: 0 };
+  }
   let skipped = 0;
   for (let i = 0; i < nParts; i++) {
     const part = body.slice(i * size, (i + 1) * size);
@@ -1310,8 +1325,8 @@ async function generateTextbookQuestions({ title, author, text, count = 10, scop
   const body = squashText(text);
   if (body.length < 800) throw new Error('NO_TEXT');
   const want = Math.max(3, Math.min(40, parseInt(count, 10) || 10));
-  const k = Math.min(8, Math.max(3, Math.ceil(want / 3)));
-  const WINDOW = 7000;
+  const k = Math.min(4, Math.max(2, Math.ceil(want / 6)));   // at most 4 requests
+  const WINDOW = 12000;
   const perPassage = Math.ceil(want / k) + 1;       // ask for a few extra, then trim
   const step = Math.max(0, Math.floor((body.length - WINDOW) / Math.max(1, k - 1)));
 

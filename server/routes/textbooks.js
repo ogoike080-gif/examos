@@ -331,12 +331,19 @@ const jobs = new Map();
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/g, ' ').trim();
 
-async function runPipeline(bookId, { count = 15, publish = true } = {}) {
+const timers = new Map();   // bookId -> timeout waiting for the AI limit to lift
+
+async function runPipeline(bookId, { count = 15, publish = true, done = {} } = {}) {
   const existing = jobs.get(bookId);
   if (existing && existing.status === 'running') return existing;
-  const job = { status: 'running', step: 'Starting…', steps: [], publish, started_at: Date.now() };
+  if (timers.has(bookId)) { clearTimeout(timers.get(bookId)); timers.delete(bookId); }
+  const job = {
+    status: 'running', step: 'Starting…', steps: [], publish, started_at: Date.now(),
+    summary: !!done.summary, questions: done.questions || 0, discarded: done.discarded || 0,
+  };
   jobs.set(bookId, job);
   const note = (m) => { job.step = m; job.steps.push(m); };
+  let quotaWait = 0;   // seconds the AI provider told us to wait
   try {
     const db = getDB();
     await ensureAITables(db);
@@ -350,39 +357,71 @@ async function runPipeline(bookId, { count = 15, publish = true } = {}) {
     const src = await textFor(db, tb, null);
 
     // 1) Summary
-    try {
-      note('Writing the summary (1–2 minutes)');
-      const r = await summarizeTextbook({ title: tb.title, author: tb.author, text: src.text });
-      await db.execute(
-        `INSERT INTO textbook_summaries (id, textbook_id, scope, summary, published) VALUES (?,?, 'book', ?, ?)
-         ON DUPLICATE KEY UPDATE summary=VALUES(summary), published=VALUES(published)`,
-        [uuidv4(), tb.id, r.summary, publish ? 1 : 0]);
-      job.summary = true;
-    } catch (e) { job.summary_error = aiMessage(e).error; }
-
-    // 2) Questions (skipping any identical to ones already saved for this book)
-    try {
-      note('Writing and checking questions (1–2 minutes)');
-      const [have] = await db.execute('SELECT question_text FROM textbook_questions WHERE textbook_id=?', [tb.id]);
-      const seen = new Set(have.map(h => norm(h.question_text)));
-      const r = await generateTextbookQuestions({ title: tb.title, author: tb.author, text: src.text, count });
-      let added = 0;
-      for (const q of r.questions) {
-        if (seen.has(norm(q.question_text))) continue;
+    if (!done.summary) {
+      try {
+        note('Writing the summary (about 1 minute)');
+        const r = await summarizeTextbook({ title: tb.title, author: tb.author, text: src.text });
         await db.execute(
-          `INSERT INTO textbook_questions (id, textbook_id, chapter_id, question_text, options, correct_answer, explanation, evidence, difficulty, status)
-           VALUES (?,?,NULL,?,?,?,?,?,?,?)`,
-          [uuidv4(), tb.id, q.question_text, JSON.stringify(q.options), q.correct_answer, q.explanation || null,
-           q.evidence || null, q.difficulty, publish ? 'published' : 'draft']);
-        added++;
+          `INSERT INTO textbook_summaries (id, textbook_id, scope, summary, published) VALUES (?,?, 'book', ?, ?)
+           ON DUPLICATE KEY UPDATE summary=VALUES(summary), published=VALUES(published)`,
+          [uuidv4(), tb.id, r.summary, publish ? 1 : 0]);
+        job.summary = true;
+      } catch (e) {
+        const m = aiMessage(e);
+        if (m.status === 429) quotaWait = Math.max(quotaWait, m.retry_after || 60);
+        else job.summary_error = m.error;
       }
-      job.questions = added;
-      job.discarded = r.discarded;
-    } catch (e) { job.questions_error = aiMessage(e).error; }
+    }
 
-    note('Done');
-    job.status = (job.summary || job.questions) ? 'done' : 'failed';
-    if (job.status === 'failed') job.error = job.summary_error || job.questions_error || 'Nothing could be prepared';
+    // 2) Questions (skipped if the AI limit was just hit; identical ones already saved are not duplicated)
+    if (!done.questions && !quotaWait) {
+      try {
+        note('Writing and checking questions (about 1 minute)');
+        const [have] = await db.execute('SELECT question_text FROM textbook_questions WHERE textbook_id=?', [tb.id]);
+        const seen = new Set(have.map(h => norm(h.question_text)));
+        const r = await generateTextbookQuestions({ title: tb.title, author: tb.author, text: src.text, count });
+        let added = 0;
+        for (const q of r.questions) {
+          if (seen.has(norm(q.question_text))) continue;
+          await db.execute(
+            `INSERT INTO textbook_questions (id, textbook_id, chapter_id, question_text, options, correct_answer, explanation, evidence, difficulty, status)
+             VALUES (?,?,NULL,?,?,?,?,?,?,?)`,
+            [uuidv4(), tb.id, q.question_text, JSON.stringify(q.options), q.correct_answer, q.explanation || null,
+             q.evidence || null, q.difficulty, publish ? 'published' : 'draft']);
+          added++;
+        }
+        job.questions = added;
+        job.discarded = r.discarded;
+      } catch (e) {
+        const m = aiMessage(e);
+        if (m.status === 429) quotaWait = Math.max(quotaWait, m.retry_after || 60);
+        else job.questions_error = m.error;
+      }
+    }
+
+    // AI limit reached: wait it out and finish by itself (up to 4 hours).
+    if (quotaWait) {
+      if (quotaWait > 4 * 3600) {
+        job.status = 'failed';
+        job.error = `The AI limit is used up for about ${Math.ceil(quotaWait / 3600)} more hours. Try again later, or turn on billing for the Gemini key.`;
+      } else {
+        const wakeMs = (quotaWait + 15) * 1000;
+        job.status = 'waiting';
+        job.waiting_until = Date.now() + wakeMs;
+        job.step = 'AI limit reached. It will finish by itself when the limit lifts.';
+        const next = { summary: job.summary, questions: job.questions, discarded: job.discarded };
+        timers.set(bookId, setTimeout(() => {
+          timers.delete(bookId);
+          const j = jobs.get(bookId); if (j && j.status === 'waiting') jobs.delete(bookId);
+          runPipeline(bookId, { count, publish, done: next }).catch(e => console.error('pipeline retry error:', e.message));
+        }, wakeMs));
+        return job;
+      }
+    } else {
+      note('Done');
+      job.status = (job.summary || job.questions) ? 'done' : 'failed';
+      if (job.status === 'failed') job.error = job.summary_error || job.questions_error || 'Nothing could be prepared';
+    }
   } catch (e) {
     job.status = 'failed';
     job.error = aiMessage(e).error;
