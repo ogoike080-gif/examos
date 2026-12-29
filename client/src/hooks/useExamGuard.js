@@ -15,8 +15,9 @@ const native = () => !!(window.Capacitor && window.Capacitor.isNativePlatform &&
 function setNativeSecure(on) {
   if (!native()) return;
   try {
-    const P = window.Capacitor.registerPlugin('ExamSecurity');
-    (on ? P.enable() : P.disable()).catch(() => {});
+    const C = window.Capacitor;
+    const P = (C && typeof C.registerPlugin === 'function') ? C.registerPlugin('ExamSecurity') : (C && C.Plugins && C.Plugins.ExamSecurity);
+    if (P) (on ? P.enable() : P.disable()).catch(() => {});
   } catch { /* plugin missing in an old app build: ignore */ }
 }
 

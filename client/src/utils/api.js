@@ -311,8 +311,9 @@ export async function openTextbook(id, page) {
   try {
     const r = await textbookAPI.readLink(id, page);
     if (native) {
-      const Browser = (window.Capacitor.Plugins && window.Capacitor.Plugins.Browser) || window.Capacitor.registerPlugin('Browser');
-      await Browser.open({ url: r.data.url });
+      const Browser = (window.Capacitor.Plugins && window.Capacitor.Plugins.Browser) || (typeof window.Capacitor.registerPlugin === 'function' ? window.Capacitor.registerPlugin('Browser') : null);
+      if (Browser && Browser.open) await Browser.open({ url: r.data.url });
+      else window.location.href = r.data.url;
     } else if (tab) tab.location.href = r.data.url;
     else window.location.href = r.data.url;
   } catch (e) { if (tab) tab.close(); throw e; }

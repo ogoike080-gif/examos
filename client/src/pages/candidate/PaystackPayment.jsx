@@ -43,10 +43,16 @@ export function payErrorMessage(err) {
 // of `import '@capacitor/browser'`. That keeps the plugin out of the website
 // build (Vite/Railway would otherwise have to resolve it), while the Android
 // app still gets it from the native side via `npx cap sync`.
-let _nativeBrowser = null;
-function getNativeBrowser() {
-  if (!_nativeBrowser) _nativeBrowser = window.Capacitor.registerPlugin('Browser');
-  return _nativeBrowser;
+// Looks a native plugin up safely. Some Android builds expose window.Capacitor without
+// registerPlugin (or only the older Plugins map), so every lookup tries both and returns
+// null instead of crashing.
+function getPlugin(name) {
+  try {
+    const C = window.Capacitor;
+    if (C && typeof C.registerPlugin === 'function') return C.registerPlugin(name);
+    if (C && C.Plugins && C.Plugins[name]) return C.Plugins[name];
+  } catch { /* fall through */ }
+  return null;
 }
 
 const isNativeApp = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
@@ -54,9 +60,9 @@ const isNativeApp = () => !!(window.Capacitor && window.Capacitor.isNativePlatfo
 // ── Google Play Billing (Android app only) ─────────────────────
 // Reached through Capacitor's global, like the Browser plugin above, so the
 // website build never needs the package.
-let _nativePurchases = null;
+let _nativePurchases;
 function getNativePurchases() {
-  if (!_nativePurchases) _nativePurchases = window.Capacitor.registerPlugin('NativePurchases');
+  if (_nativePurchases === undefined) _nativePurchases = getPlugin('NativePurchases');
   return _nativePurchases;
 }
 const sleep = (ms) => new Promise(ok => setTimeout(ok, ms));
@@ -79,13 +85,26 @@ async function confirmPlayPurchase({ purchaseToken, productId, reference }) {
   throw lastErr || new Error('verify failed');
 }
 
-async function payWithGooglePlay({ email, full_name, metadata, onSuccess, onClose }) {
+// Fallback for app builds that cannot reach the Play Billing plugin: Paystack's hosted
+// checkout page opened in a real browser window (the inline popup does not work in a WebView).
+async function payWithRedirect({ email, full_name, amount, metadata, onClose }) {
+  const res = await axios.post(`${API}/payments/initialize`, { email, full_name, amount, metadata, mode: 'redirect' });
+  const url = res.data.authorization_url;
+  if (!url) throw new Error('Could not start checkout. Please try again.');
+  const B = getPlugin('Browser');
+  if (B && typeof B.open === 'function') await B.open({ url });
+  else window.location.href = url;
+  onClose && onClose();
+}
+
+async function payWithGooglePlay({ email, full_name, amount, metadata, onSuccess, onClose }) {
   if (metadata?.plan_id !== 'student' || !metadata?.exam_body) {
     toast.error('This plan is not sold in the app. Visit studynavo.com to get it.');
     onClose && onClose();
     return;
   }
   const NP = getNativePurchases();
+  if (!NP) return payWithRedirect({ email, full_name, amount, metadata, onClose });
   try {
     const s = await NP.isBillingSupported();
     if (!s?.isBillingSupported) throw new Error('unsupported');
@@ -166,7 +185,7 @@ export function usePaystack() {
     // ── Android app: Google Play Billing (a Play Store requirement for in-app access) ──
     // The website keeps Paystack below.
     if (isNativeApp()) {
-      return payWithGooglePlay({ email, full_name, metadata, onSuccess, onClose });
+      return payWithGooglePlay({ email, full_name, amount, metadata, onSuccess, onClose });
     }
 
     // ── Web: inline popup ──
