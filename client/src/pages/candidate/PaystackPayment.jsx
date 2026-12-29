@@ -13,13 +13,30 @@ const API = import.meta.env.VITE_API_URL || '/api';
 
 // ── Paystack inline payment ───────────────────────────────────
 function loadPaystackScript() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (window.PaystackPop) { resolve(); return; }
+    const done = (fn) => { clearTimeout(timer); fn(); };
+    const timer = setTimeout(() => {
+      reject(new Error('Could not reach Paystack. Check your internet or data connection and try again.'));
+    }, 20000);
     const script = document.createElement('script');
     script.src = 'https://js.paystack.co/v1/inline.js';
-    script.onload = resolve;
+    script.onload = () => done(() => (window.PaystackPop ? resolve() : reject(new Error('Paystack did not load. Please try again.'))));
+    script.onerror = () => done(() => reject(new Error('Paystack is blocked or unreachable on this network. Switch between Wi-Fi and mobile data (or turn off any ad-blocker/VPN) and try again.')));
     document.head.appendChild(script);
   });
+}
+
+// One place that turns any payment failure into a message a student can act on.
+export function payErrorMessage(err) {
+  const d = err?.response?.data;
+  if (d?.error) return d.error;
+  if (d?.message) return d.message;
+  if (err?.response) return `Payment service error (${err.response.status}). Please try again in a minute.`;
+  if (err?.code === 'ERR_NETWORK' || /network error/i.test(err?.message || '')) {
+    return 'No connection to StudyNavo. Check your internet and try again.';
+  }
+  return err?.message || 'Something went wrong — try again';
 }
 
 // The native Browser plugin is reached through Capacitor's own global instead
@@ -278,7 +295,7 @@ export function SubscriptionPlans({ currentPlan = 'free', userEmail, onSuccess }
         },
       });
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Payment failed');
+      toast.error(payErrorMessage(err));
       setLoading(null);
     }
   };

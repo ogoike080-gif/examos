@@ -5,7 +5,7 @@ import { ThemeToggle } from '../components/ThemeProvider';
 import Calculator from './candidate/Calculator';
 import MathText from '../components/MathText';
 import ExplanationBox from '../components/ExplanationBox';
-import { usePaystack, isRealEmail } from './candidate/PaystackPayment';
+import { usePaystack, isRealEmail, payErrorMessage } from './candidate/PaystackPayment';
 import { useAuthStore } from '../store';
 import { syllabusAPI, subjectAPI, reportPracticeResult } from '../utils/api';
 
@@ -492,7 +492,8 @@ export function FreeTrialPaywall({ onDismiss, examBody, message }) {
         onClose: () => setLoading(false),
       });
     } catch (err) {
-      setError(err.response?.data?.error || 'Something went wrong — try again');
+      console.error('Checkout failed:', err);
+      setError(payErrorMessage(err));
       setLoading(false);
     }
   };

@@ -100,6 +100,65 @@ export function InstallBanner() {
   );
 }
 
+// ── iPhone / iPad install hint ────────────────────────────────
+// iOS never shows an install prompt, so we explain Share → Add to Home Screen.
+function isIOS() {
+  const ua = navigator.userAgent || '';
+  const iPadOS = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  return /iPhone|iPad|iPod/.test(ua) || iPadOS;
+}
+function isStandalone() {
+  return window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+}
+
+export function IOSInstallHint() {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    try {
+      if (window.Capacitor?.isNativePlatform?.()) return;   // inside the Android app
+      if (!isIOS() || isStandalone()) return;
+      if (localStorage.getItem('ios-install-dismissed') === '1') return;
+    } catch { /* ignore */ }
+    const t = setTimeout(() => setShow(true), 2500);
+    return () => clearTimeout(t);
+  }, []);
+
+  if (!show) return null;
+  const close = () => {
+    setShow(false);
+    try { localStorage.setItem('ios-install-dismissed', '1'); } catch {}
+  };
+  const step = { display:'flex', alignItems:'center', gap:10, fontSize:13, marginTop:8 };
+  const num = { width:22, height:22, borderRadius:'50%', background:'var(--brand)', color:'#fff',
+    display:'flex', alignItems:'center', justifyContent:'center', fontSize:12, fontWeight:800, flexShrink:0 };
+  return (
+    <div style={{
+      position:'fixed', bottom:14, left:12, right:12, zIndex:300,
+      background:'var(--bg-glass, #fff)', backdropFilter:'blur(20px)', WebkitBackdropFilter:'blur(20px)',
+      border:'1px solid var(--border-md, #ddd)', borderRadius:18, padding:'14px 16px',
+      boxShadow:'0 10px 30px rgba(0,0,0,.25)', paddingBottom:'calc(14px + env(safe-area-inset-bottom))',
+    }}>
+      <div style={{ display:'flex', alignItems:'center', gap:10 }}>
+        <img src="/icons/apple-touch-icon.png" alt="" width="40" height="40" style={{ borderRadius:10 }} />
+        <div style={{ flex:1 }}>
+          <div style={{ fontWeight:800, fontSize:14 }}>Install StudyNavo on your iPhone</div>
+          <div style={{ fontSize:11, color:'var(--text-muted)' }}>Free · opens full screen like an app</div>
+        </div>
+        <button onClick={close} aria-label="Close" style={{
+          background:'none', border:'none', fontSize:20, color:'var(--text-muted)', cursor:'pointer' }}>×</button>
+      </div>
+      <div style={step}><span style={num}>1</span>
+        <span>Open this page in <b>Safari</b>, then tap the <b>Share</b> button
+          <span style={{ display:'inline-block', margin:'0 4px', fontSize:16 }}>⬆️</span> at the bottom</span></div>
+      <div style={step}><span style={num}>2</span>
+        <span>Scroll down and tap <b>Add to Home Screen</b> ➕</span></div>
+      <div style={step}><span style={num}>3</span>
+        <span>Tap <b>Add</b>. The StudyNavo icon appears on your home screen.</span></div>
+    </div>
+  );
+}
+
 // ── Offline Banner ────────────────────────────────────────────
 export function OfflineBanner() {
   const { isOnline } = usePWA();
@@ -163,6 +222,7 @@ export function PWAWrapper() {
   return (
     <>
       <InstallBanner />
+      <IOSInstallHint />
       <OfflineBanner />
       <UpdateBanner />
     </>
