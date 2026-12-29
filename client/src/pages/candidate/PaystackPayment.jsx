@@ -114,7 +114,16 @@ async function payWithGooglePlay({ email, full_name, amount, metadata, onSuccess
     return;
   }
 
-  const start = await axios.post(`${API}/payments/play/start`, { email, full_name, exam_body: metadata.exam_body });
+  let start;
+  try {
+    start = await axios.post(`${API}/payments/play/start`, { email, full_name, exam_body: metadata.exam_body });
+  } catch (e) {
+    // The server has no Google Play credentials yet (503): until it does, pay through
+    // Paystack's hosted page so students are never blocked. This path switches itself off
+    // as soon as Play is configured on the server.
+    if (e.response?.status === 503) return payWithRedirect({ email, full_name, amount, metadata, onClose });
+    throw e;
+  }
   const { reference, product_id: productId } = start.data;
 
   // Find the offer Google sells for this pass (price comes from Google Play).
