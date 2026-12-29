@@ -45,6 +45,84 @@ const SUBJECTS = [
   { name:'Agricultural Science',icon:'🌾', color:'#84CC16' },
 ];
 
+// ── FESTIVE FALL: tiny Christmas objects + a faint "Welcome 2027" drifting down ──
+// Shows itself 1 Dec to 15 Jan and then switches off by itself. Respects
+// "reduce motion", pauses when the tab is hidden, and never blocks taps/clicks.
+const FESTIVE_ON = (() => { const d = new Date(); return d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 15); })();
+const OBJECTS = ['❄️', '❄', '🎄', '🎁', '⭐', '🔔', '🎊', '✨', '🍬', '🦌'];
+const WELCOME = ['Welcome 2027', '🎆 2027', 'Happy New Year', '2027 ✨'];
+
+function FestiveFall() {
+  const ref = React.useRef(null);
+  useEffect(() => {
+    if (!FESTIVE_ON) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const canvas = ref.current; if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    let w = 0, h = 0, raf = 0, last = 0;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const resize = () => {
+      w = window.innerWidth; h = window.innerHeight;
+      canvas.width = w * dpr; canvas.height = h * dpr;
+      canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    const small = w < 600;
+    const rnd = (a, b) => a + Math.random() * (b - a);
+    const make = (initial) => {
+      const r = Math.random();
+      let kind = 'object';
+      if (r > 0.9) kind = 'welcome';        // ~10%: faint New Year text
+      else if (r > 0.7) kind = 'confetti';  // ~20%: tiny coloured confetti
+      const it = {
+        kind, x: rnd(0, w), y: initial ? rnd(-h, h) : rnd(-60, -10),
+        vy: rnd(18, 48), sway: rnd(8, 26), phase: rnd(0, 6.28), freq: rnd(0.5, 1.4),
+        rot: rnd(0, 6.28), vr: rnd(-1.2, 1.2),
+      };
+      if (kind === 'object') { it.ch = OBJECTS[(Math.random() * OBJECTS.length) | 0]; it.size = rnd(10, 19); it.alpha = rnd(0.55, 0.9); }
+      if (kind === 'confetti') { it.col = ['#ff5a5f', '#ffd166', '#06d6a0', '#4cc9f0', '#c77dff'][(Math.random() * 5) | 0]; it.size = rnd(3, 6); it.alpha = rnd(0.6, 0.9); }
+      if (kind === 'welcome') { it.ch = WELCOME[(Math.random() * WELCOME.length) | 0]; it.size = rnd(13, 22); it.alpha = rnd(0.16, 0.3); it.vy = rnd(12, 26); it.sway = rnd(6, 14); }
+      return it;
+    };
+    const N = small ? 34 : 64;
+    const items = Array.from({ length: N }, () => make(true));
+
+    const frame = (t) => {
+      raf = requestAnimationFrame(frame);
+      if (document.hidden) { last = t; return; }
+      const dt = Math.min(0.05, (t - last) / 1000 || 0.016); last = t;
+      ctx.clearRect(0, 0, w, h);
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        it.y += it.vy * dt; it.phase += it.freq * dt; it.rot += it.vr * dt;
+        const x = it.x + Math.sin(it.phase) * it.sway;
+        if (it.y > h + 30) { items[i] = make(false); continue; }
+        ctx.globalAlpha = it.alpha;
+        if (it.kind === 'confetti') {
+          ctx.save(); ctx.translate(x, it.y); ctx.rotate(it.rot);
+          ctx.fillStyle = it.col; ctx.fillRect(-it.size / 2, -it.size / 4, it.size, it.size / 2); ctx.restore();
+        } else if (it.kind === 'welcome') {
+          ctx.save(); ctx.translate(x, it.y); ctx.rotate(Math.sin(it.phase) * 0.12);
+          ctx.font = `800 ${it.size}px system-ui, sans-serif`; ctx.textAlign = 'center';
+          ctx.fillStyle = '#8aa4ff'; ctx.fillText(it.ch, 0, 0); ctx.restore();
+        } else {
+          ctx.save(); ctx.translate(x, it.y); ctx.rotate(Math.sin(it.phase) * 0.35);
+          ctx.font = `${it.size}px system-ui, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(it.ch, 0, 0); ctx.restore();
+        }
+      }
+      ctx.globalAlpha = 1;
+    };
+    raf = requestAnimationFrame(frame);
+    return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', resize); };
+  }, []);
+  if (!FESTIVE_ON) return null;
+  return <canvas ref={ref} aria-hidden="true" style={{ position: 'fixed', top: 0, left: 0, zIndex: 1, pointerEvents: 'none' }} />;
+}
+
 export default function LandingPage() {
   const navigate = useNavigate();
   // Everyone goes straight to practice. Guests get the free trial there
@@ -60,6 +138,7 @@ export default function LandingPage() {
 
   return (
     <div style={{ minHeight:'100dvh', background:'var(--bg-base)', overflowX:'hidden' }}>
+      <FestiveFall />
 
       {/* ── NAVBAR ── */}
       <nav style={{

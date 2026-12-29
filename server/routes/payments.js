@@ -6,6 +6,7 @@ const { getDB } = require('../models/db');
 const bcrypt = require('bcryptjs');
 const { authenticate, optionalAuthenticate, generateToken, startSession, checkOrBindDevice } = require('../middleware/auth');
 const { grantExamUnlock, listUnlockedExamBodies } = require('../services/examAccess');
+const play = require('../services/googlePlay');
 
 const router = express.Router();
 
@@ -358,6 +359,194 @@ router.post('/verify', optionalAuthenticate, async (req, res) => {
   } catch (err) {
     console.error('payment verify error:', err.message);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ═══════════════════ GOOGLE PLAY BILLING (Android app) ═══════════════════════
+// Inside the Android app students pay through Google Play (a store requirement
+// for digital access); the website keeps using Paystack. A purchase is a
+// 30-day pass for ONE exam body, exactly like the Paystack unlock, and ends up
+// in the same exam_unlocks table, so every access rule stays unchanged.
+//
+//   1) POST /play/start   -> makes a pending payment row, returns its reference
+//                            (the app hands that reference to Google as the
+//                            "obfuscated account id", tying the purchase to it)
+//   2) the app opens the Google Play purchase sheet
+//   3) POST /play/verify  -> we ask Google whether the purchase is real and
+//                            active, then grant the unlock and acknowledge it
+
+let playTablesReady = false;
+async function ensurePlayTables(db) {
+  if (playTablesReady) return;
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS play_purchases (
+      token_hash CHAR(64) PRIMARY KEY,
+      purchase_token TEXT NOT NULL,
+      payment_id VARCHAR(36) NOT NULL,
+      user_id VARCHAR(36) NULL,
+      product_id VARCHAR(100) NOT NULL,
+      exam_body VARCHAR(20) NOT NULL,
+      order_id VARCHAR(100) NULL,
+      state VARCHAR(60) NULL,
+      expires_at DATETIME NULL,
+      is_test TINYINT(1) DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_pp_user (user_id)
+    )
+  `);
+  playTablesReady = true;
+}
+const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+
+// POST /api/payments/play/start   { exam_body, email?, full_name? }
+router.post('/play/start', optionalAuthenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensurePaymentsTables(db);
+    await ensurePlayTables(db);
+    if (!play.isConfigured()) return res.status(503).json({ error: 'Google Play payments are not set up on the server yet.' });
+
+    const examBody = String(req.body?.exam_body || '').toUpperCase();
+    const productId = play.productFor(examBody);
+    if (!examBody || !productId) return res.status(400).json({ error: 'This exam cannot be bought in the app yet.' });
+
+    const { email, full_name } = req.body || {};
+    if (!req.user) {
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.endsWith('@ogotech.internal')) {
+        return res.status(400).json({ error: 'A valid email is required.' });
+      }
+      if (!full_name?.trim()) return res.status(400).json({ error: 'Your name is required.' });
+    }
+
+    const price = await getStudentPrice(db, examBody);
+    const reference = `PLAY-${Date.now()}-${uuidv4().slice(0, 8).toUpperCase()}`;   // <= 64 chars (Google limit)
+    const deviceId = req.user ? null : (req.headers['x-device-id'] || null);
+    await db.execute(
+      `INSERT INTO payments (id, user_id, pending_full_name, pending_email, pending_device_id, reference, amount, plan_id, plan_name, exam_body, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'student', 'Student', ?, 'pending')`,
+      [uuidv4(), req.user ? req.user.id : null, req.user ? null : full_name.trim(), req.user ? null : email, deviceId, reference, price, examBody]
+    );
+    res.json({ reference, product_id: productId, exam_body: examBody });
+  } catch (err) {
+    console.error('play start error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/payments/play/verify   { purchase_token, product_id, reference? }
+// `reference` may be missing when recovering an earlier purchase; Google echoes
+// it back inside the purchase, so it is recovered from there.
+router.post('/play/verify', optionalAuthenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensurePaymentsTables(db);
+    await ensurePlayTables(db);
+    if (!play.isConfigured()) return res.status(503).json({ error: 'Google Play payments are not set up on the server yet.' });
+
+    const { purchase_token: token, product_id: productId } = req.body || {};
+    if (!token || !productId) return res.status(400).json({ error: 'purchase_token and product_id are required' });
+    const examBody = play.bodyFor(productId);
+    if (!examBody) return res.status(400).json({ error: 'Unknown product' });
+
+    let sub;
+    try { sub = play.parseSubscription(await play.getSubscription(token)); }
+    catch (e) {
+      console.error('Google Play lookup failed:', e.response?.status, e.response?.data?.error?.message || e.message);
+      return res.status(400).json({ error: 'Google could not confirm this purchase.' });
+    }
+    if (sub.productId !== productId) return res.status(400).json({ error: 'Purchase does not match the product.' });
+    if (sub.pending) return res.status(202).json({ pending: true, message: 'Your payment is still pending with Google Play. Access turns on as soon as it completes.' });
+    if (!sub.active) return res.status(402).json({ error: 'This purchase is not active (expired, cancelled or refunded).' });
+
+    const reference = sub.obfuscatedAccountId || req.body.reference;
+    if (!reference || !String(reference).startsWith('PLAY-')) return res.status(400).json({ error: 'Purchase is not linked to a StudyNavo checkout.' });
+    if (req.body.reference && sub.obfuscatedAccountId && req.body.reference !== sub.obfuscatedAccountId) {
+      return res.status(400).json({ error: 'Purchase does not belong to this checkout.' });
+    }
+
+    const [payments] = await db.execute('SELECT * FROM payments WHERE reference=?', [reference]);
+    const payment = payments[0];
+    if (!payment) return res.status(404).json({ error: 'Checkout record not found' });
+    if (payment.plan_id !== 'student' || String(payment.exam_body).toUpperCase() !== examBody) {
+      return res.status(400).json({ error: 'Purchase does not match the exam that was selected.' });
+    }
+    if (payment.user_id && req.user && payment.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'This purchase belongs to another account.' });
+    }
+
+    // One Google purchase can only ever unlock for ONE checkout.
+    const th = tokenHash(token);
+    const [prev] = await db.execute('SELECT payment_id FROM play_purchases WHERE token_hash=?', [th]);
+    if (prev[0] && prev[0].payment_id !== payment.id) {
+      return res.status(409).json({ error: 'This purchase has already been used.' });
+    }
+    if (!prev[0]) {
+      // A checkout that already unlocked with a different Google purchase can't be reused.
+      const [other] = await db.execute('SELECT token_hash FROM play_purchases WHERE payment_id=?', [payment.id]);
+      if (other[0]) return res.status(409).json({ error: 'This checkout was already completed.' });
+    }
+
+    const result = await finalizePayment(db, payment, { source: 'google_play', order_id: sub.orderId, state: sub.state, test: sub.isTest });
+
+    // Align the unlock with what Google actually sold (not a flat 30 days from now).
+    const [pay2] = await db.execute('SELECT user_id FROM payments WHERE id=?', [payment.id]);
+    const userId = pay2[0]?.user_id || payment.user_id;
+    await db.execute('UPDATE exam_unlocks SET expires_at=? WHERE user_id=? AND exam_body=?', [sub.expiry, userId, examBody]);
+
+    await db.execute(
+      `INSERT INTO play_purchases (token_hash, purchase_token, payment_id, user_id, product_id, exam_body, order_id, state, expires_at, is_test)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON DUPLICATE KEY UPDATE state=VALUES(state), expires_at=VALUES(expires_at), user_id=VALUES(user_id)`,
+      [th, token, payment.id, userId, productId, examBody, sub.orderId, sub.state, sub.expiry, sub.isTest ? 1 : 0]);
+
+    if (!sub.acknowledged) {
+      try { await play.acknowledge(productId, token); }
+      catch (e) { console.error('Play acknowledge failed (will be retried on next verify):', e.response?.data?.error?.message || e.message); }
+    }
+
+    res.json({
+      success: true,
+      plan_id: 'student',
+      plan_name: 'Student',
+      expires_at: sub.expiry,
+      new_session: (result.newSession && (!payment.pending_device_id || payment.pending_device_id === (req.headers['x-device-id'] || null))) ? result.newSession : null,
+    });
+  } catch (err) {
+    console.error('play verify error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/payments/play/rtdn?key=...   Google "real-time developer notifications"
+// (Pub/Sub push). Keeps unlocks in step with refunds, expiry and renewals.
+router.post('/play/rtdn', async (req, res) => {
+  try {
+    const key = process.env.PLAY_RTDN_KEY;
+    if (!key) return res.status(503).end();
+    if (req.query.key !== key) return res.status(403).end();
+    res.status(200).end();                      // acknowledge first; Pub/Sub retries on errors
+
+    const raw = req.body?.message?.data;
+    if (!raw) return;
+    const note = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+    const sn = note.subscriptionNotification;
+    if (!sn?.purchaseToken || !play.isConfigured()) return;
+
+    const db = getDB();
+    await ensurePlayTables(db);
+    const th = tokenHash(sn.purchaseToken);
+    const [rows] = await db.execute('SELECT * FROM play_purchases WHERE token_hash=?', [th]);
+    const pp = rows[0];
+    if (!pp) return;                            // not one of ours (or not verified yet)
+
+    const sub = play.parseSubscription(await play.getSubscription(sn.purchaseToken));
+    // Active: mirror Google's expiry. Refunded/expired: end access now.
+    const expiry = sub.active ? sub.expiry : new Date();
+    await db.execute('UPDATE exam_unlocks SET expires_at=? WHERE user_id=? AND exam_body=?', [expiry, pp.user_id, pp.exam_body]);
+    await db.execute('UPDATE play_purchases SET state=?, expires_at=? WHERE token_hash=?', [sub.state, sub.expiry, th]);
+  } catch (err) {
+    console.error('play rtdn error:', err.message);
   }
 });
 

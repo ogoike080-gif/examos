@@ -12,19 +12,25 @@ const tabS = (on) => ({ padding: '7px 14px', borderRadius: 'var(--r-full)', bord
 export default function LibraryPanel() {
   const navigate = useNavigate();
   const [books, setBooks] = useState(null);
+  const [error, setError] = useState('');
   const [openId, setOpenId] = useState(null);
 
   useEffect(() => {
-    textbookAPI.library().then(r => setBooks(r.data.books || [])).catch(() => setBooks([]));
+    textbookAPI.library()
+      .then(r => setBooks(r.data.books || []))
+      .catch(e => { setError(e.response?.data?.error || e.message || 'unknown error'); setBooks([]); });
   }, []);
 
-  if (books === null || books.length === 0) return null;   // nothing uploaded yet: show nothing
+  const head = <p style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: 10 }}>📚 Library: books, summaries and practice</p>;
+  if (books === null) return <div>{head}<p style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading library…</p></div>;
+  if (error) return <div>{head}<div style={cardS}><p style={{ fontSize: 13, color: 'var(--danger)' }}>The Library could not load: {error}</p></div></div>;
+  if (books.length === 0) return <div>{head}<div style={cardS}><p style={{ fontSize: 13, color: 'var(--text-muted)' }}>No books have been added yet. Check back soon.</p></div></div>;
 
   if (openId) return <BookView id={openId} onBack={() => setOpenId(null)} navigate={navigate} />;
 
   return (
     <div>
-      <p style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: 10 }}>📚 Library: books, summaries and practice</p>
+      {head}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 12 }}>
         {books.map(b => (
           <div key={b.id} style={{ ...cardS, cursor: 'pointer' }} onClick={() => setOpenId(b.id)}>

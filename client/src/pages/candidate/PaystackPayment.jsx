@@ -34,39 +34,122 @@ function getNativeBrowser() {
 
 const isNativeApp = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
 
+// ── Google Play Billing (Android app only) ─────────────────────
+// Reached through Capacitor's global, like the Browser plugin above, so the
+// website build never needs the package.
+let _nativePurchases = null;
+function getNativePurchases() {
+  if (!_nativePurchases) _nativePurchases = window.Capacitor.registerPlugin('NativePurchases');
+  return _nativePurchases;
+}
+const sleep = (ms) => new Promise(ok => setTimeout(ok, ms));
+
+// Asks our server to confirm the purchase with Google. Retries a few times so
+// a weak connection right after paying doesn't lose the unlock.
+async function confirmPlayPurchase({ purchaseToken, productId, reference }) {
+  let lastErr = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const r = await axios.post(`${API}/payments/play/verify`, { purchase_token: purchaseToken, product_id: productId, reference });
+      return { status: r.status, data: r.data };
+    } catch (e) {
+      const st = e.response?.status;
+      if (st && st >= 400 && st < 500 && st !== 429) throw e;     // a real "no": don't hammer it
+      lastErr = e;
+      await sleep(2500);
+    }
+  }
+  throw lastErr || new Error('verify failed');
+}
+
+async function payWithGooglePlay({ email, full_name, metadata, onSuccess, onClose }) {
+  if (metadata?.plan_id !== 'student' || !metadata?.exam_body) {
+    toast.error('This plan is not sold in the app. Visit studynavo.com to get it.');
+    onClose && onClose();
+    return;
+  }
+  const NP = getNativePurchases();
+  try {
+    const s = await NP.isBillingSupported();
+    if (!s?.isBillingSupported) throw new Error('unsupported');
+  } catch {
+    toast.error('Google Play billing is not available on this phone. Update the Play Store and try again.');
+    onClose && onClose();
+    return;
+  }
+
+  const start = await axios.post(`${API}/payments/play/start`, { email, full_name, exam_body: metadata.exam_body });
+  const { reference, product_id: productId } = start.data;
+
+  // Find the offer Google sells for this pass (price comes from Google Play).
+  let offer = null;
+  try {
+    const { products } = await NP.getProducts({ productIdentifiers: [productId], productType: 'subs' });
+    const mine = (products || []).filter(p => !p.planIdentifier || p.planIdentifier === productId);
+    offer = mine.find(p => !p.offerId) || mine[0] || null;
+  } catch { /* handled below */ }
+  if (!offer) {
+    toast.error('This pass is not available in Google Play yet. Please try again later.');
+    onClose && onClose();
+    return;
+  }
+
+  let tx;
+  try {
+    tx = await NP.purchaseProduct({
+      productIdentifier: productId,
+      productType: 'subs',
+      ...(offer.offerToken ? { offerToken: offer.offerToken } : { planIdentifier: offer.identifier }),
+      appAccountToken: reference,          // Google echoes this back, which ties the purchase to this checkout
+      autoAcknowledgePurchases: false,     // our server acknowledges after it has checked the purchase
+    });
+  } catch (e) {
+    const code = e?.code || '';
+    const msg = String(e?.message || '');
+    if (code === 'USER_CANCELED' || /cancel/i.test(msg)) { onClose && onClose(); return; }
+    if (code === 'PURCHASE_PENDING' || /pending/i.test(msg)) {
+      toast('Your payment is pending with Google Play. Access turns on once it completes.', { icon: 'ℹ' });
+      onClose && onClose();
+      return;
+    }
+    if (code === 'ITEM_ALREADY_OWNED' || /already.*own/i.test(msg)) {
+      // The pass was bought before but never confirmed with our server: recover it.
+      try {
+        const { purchases } = await NP.getPurchases({ productType: 'subs' });
+        const owned = (purchases || []).find(p => (p.productIdentifier || p.productId) === productId && p.purchaseToken);
+        if (owned) {
+          const r = await confirmPlayPurchase({ purchaseToken: owned.purchaseToken, productId });
+          onSuccess && onSuccess(r.data);
+          return;
+        }
+      } catch { /* fall through */ }
+      toast.error('You already have this pass in Google Play. Reopen the app in a minute; access activates automatically.');
+      onClose && onClose();
+      return;
+    }
+    throw e;
+  }
+
+  try {
+    const r = await confirmPlayPurchase({ purchaseToken: tx.purchaseToken, productId, reference });
+    if (r.status === 202) {
+      toast(r.data?.message || 'Payment pending with Google Play.', { icon: 'ℹ' });
+      onClose && onClose();
+      return;
+    }
+    onSuccess && onSuccess(r.data);
+  } catch (e) {
+    toast.error(e.response?.data?.error || 'We could not confirm your purchase yet. If Google charged you, reopen the app in a minute; it activates automatically.');
+    onClose && onClose();
+  }
+}
+
 export function usePaystack() {
   const pay = async ({ email, full_name, amount, metadata = {}, onSuccess, onClose }) => {
-    // ── Native app: hosted checkout in a real browser window ──
-    // Paystack's inline popup fails inside the Android WebView, so the server
-    // starts the transaction and we open its checkout page in the system
-    // browser, then verify when the user closes it.
+    // ── Android app: Google Play Billing (a Play Store requirement for in-app access) ──
+    // The website keeps Paystack below.
     if (isNativeApp()) {
-      const res = await axios.post(`${API}/payments/initialize`, { email, full_name, amount, metadata, mode: 'redirect' });
-      const { reference, authorization_url } = res.data;
-      const Browser = getNativeBrowser();
-
-      let handled = false;
-      const confirm = async () => {
-        if (handled) return;
-        handled = true;
-        for (let i = 0; i < 4; i++) {
-          try {
-            const r = await axios.post(`${API}/payments/verify`, { reference });
-            onSuccess && onSuccess(r.data);
-            return;
-          } catch (e) {
-            await new Promise(ok => setTimeout(ok, 2500));
-          }
-        }
-        toast.error('Payment not confirmed yet. If you were charged, reopen the app in a minute — access activates automatically.');
-        onClose && onClose();
-      };
-      const sub = await Browser.addListener('browserFinished', () => {
-        sub.remove();
-        confirm();
-      });
-      await Browser.open({ url: authorization_url });
-      return;
+      return payWithGooglePlay({ email, full_name, metadata, onSuccess, onClose });
     }
 
     // ── Web: inline popup ──
