@@ -1237,6 +1237,147 @@ If a question genuinely doesn't fit any topic in the list well, use "topic": nul
   return Array.isArray(parsed) ? parsed : [];
 }
 
+// ═══════════════════════════ TEXTBOOK / NOVEL TOOLS ═══════════════════════════
+// Used by routes/textbooks.js. Both work from the text extracted from an
+// uploaded PDF/DOCX, so a scanned (image-only) file has nothing to work with.
+
+// One plain-text generation call that treats a blocked/empty response as an
+// error the caller can skip, instead of crashing a long multi-part job.
+async function textbookGen(prompt) {
+  const response = await ai.models.generateContent({ model: MODEL, contents: prompt });
+  const finishReason = response.candidates?.[0]?.finishReason;
+  if (finishReason && finishReason !== 'STOP') {
+    const e = new Error(`blocked:${finishReason}`); e.blocked = true; throw e;
+  }
+  if (!response.text) { const e = new Error('blocked:empty'); e.blocked = true; throw e; }
+  return response.text;
+}
+
+function squashText(t) { return String(t || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim(); }
+function normForMatch(t) { return String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/g, ' ').trim(); }
+
+/**
+ * Summary of a book/novel/chapter from its extracted text.
+ * Long texts are read in parts (notes per part), then combined.
+ * Returns { summary, partsRead, partsSkipped }.
+ */
+async function summarizeTextbook({ title, author, text, scopeLabel }) {
+  const body = squashText(text);
+  if (body.length < 400) throw new Error('NO_TEXT');
+  const PART = 40000, MAX_PARTS = 8;
+  const nParts = Math.min(MAX_PARTS, Math.max(1, Math.ceil(body.length / PART)));
+  const size = Math.ceil(body.length / nParts);
+  const notes = [];
+  let skipped = 0;
+  for (let i = 0; i < nParts; i++) {
+    const part = body.slice(i * size, (i + 1) * size);
+    try {
+      const out = await textbookGen(
+`You are helping a Nigerian student study "${title}"${author ? ` by ${author}` : ''}${scopeLabel ? ` (${scopeLabel})` : ''}.
+Below is part ${i + 1} of ${nParts} of the text. Write concise study notes on THIS part only (max 180 words): what happens or is taught, people/characters/key terms that appear, and important ideas or themes. Use your own words; do not copy sentences. Plain text, no preamble.
+
+TEXT:
+${part}`);
+      notes.push(`Part ${i + 1}: ${out.trim()}`);
+    } catch (e) {
+      if (!e.blocked) throw e;      // quota / network errors bubble up to the route
+      skipped++;
+    }
+  }
+  if (!notes.length) throw new Error('BLOCKED');
+
+  const final = await textbookGen(
+`Using ONLY the notes below, write a clear study summary of "${title}"${author ? ` by ${author}` : ''}${scopeLabel ? ` (${scopeLabel})` : ''} for a Nigerian secondary-school / exam-preparation student.
+
+If it is a novel or play, use these headings: Overview, Setting, Main Characters (one line each), Plot in Brief (in order), Themes, Style and Language, What Examiners Usually Ask.
+If it is a textbook or notes, use: Overview, Key Concepts (bulleted), Important Definitions/Formulas, How It Is Examined.
+
+Rules: simple English; paraphrase, never quote more than a short phrase; do not invent events not in the notes; if the notes don't support a heading, omit it. Plain text with the headings on their own lines.
+
+NOTES:
+${notes.join('\n\n')}`);
+  return { summary: final.trim(), partsRead: notes.length, partsSkipped: skipped };
+}
+
+/**
+ * Possible exam questions from a book's text. Accuracy first: every question
+ * must carry a short verbatim "evidence" quote that actually appears in the
+ * passage it was written from, and the answer must be one of the 4 options.
+ * Anything that fails these checks is discarded.
+ * Returns { questions: [...], discarded }.
+ */
+async function generateTextbookQuestions({ title, author, text, count = 10, scopeLabel }) {
+  const body = squashText(text);
+  if (body.length < 800) throw new Error('NO_TEXT');
+  const want = Math.max(3, Math.min(40, parseInt(count, 10) || 10));
+  const k = Math.min(8, Math.max(3, Math.ceil(want / 3)));
+  const WINDOW = 7000;
+  const perPassage = Math.ceil(want / k) + 1;       // ask for a few extra, then trim
+  const step = Math.max(0, Math.floor((body.length - WINDOW) / Math.max(1, k - 1)));
+
+  const out = [];
+  const seen = new Set();
+  let discarded = 0, blockedPassages = 0;
+
+  for (let i = 0; i < k && out.length < want + k; i++) {
+    let start = Math.min(i * step, Math.max(0, body.length - WINDOW));
+    // begin at a sentence start where possible
+    const dot = body.indexOf('. ', start); if (dot !== -1 && dot - start < 400) start = dot + 2;
+    const passage = body.slice(start, start + WINDOW);
+    const passNorm = normForMatch(passage);
+    let data;
+    try {
+      const raw = await textbookGen(
+`You are an experienced Nigerian examiner (WAEC/JAMB/NECO style). From the passage below, taken from "${title}"${author ? ` by ${author}` : ''}${scopeLabel ? ` (${scopeLabel})` : ''}, write ${perPassage} multiple-choice questions that test understanding (events, characters, motives, themes, vocabulary in context, or the concepts taught).
+
+STRICT RULES:
+- Each question must be answerable from the passage itself. Do not use outside knowledge.
+- Exactly 4 options; exactly ONE correct; the wrong options must be plausible but clearly wrong.
+- "correct_answer" must be written exactly as one of the options.
+- "evidence" must be a SHORT quote (5 to 25 words) copied word-for-word from the passage that proves the answer.
+- "explanation": one or two sentences, in your own words.
+- Do not ask about page numbers or formatting. Avoid "all of the above"/"none of the above".
+
+Respond in JSON only (no markdown):
+{"questions":[{"question_text":"...","options":["...","...","...","..."],"correct_answer":"...","explanation":"...","evidence":"...","difficulty":"easy|medium|hard"}]}
+
+PASSAGE:
+${passage}`);
+      data = extractJSON(raw);
+    } catch (e) {
+      if (e.blocked) { blockedPassages++; continue; }
+      if (/JSON|parse/i.test(e.message || '')) { discarded += perPassage; continue; }
+      throw e;
+    }
+    for (const q of (data.questions || [])) {
+      const opts = Array.isArray(q.options) ? q.options.map(o => String(o).trim()).filter(Boolean) : [];
+      const ans = String(q.correct_answer || '').trim();
+      const ev = normForMatch(q.evidence);
+      const ok =
+        String(q.question_text || '').trim().length >= 15 &&
+        opts.length === 4 && new Set(opts.map(o => o.toLowerCase())).size === 4 &&
+        opts.some(o => o === ans) &&
+        ev.split(' ').length >= 4 && passNorm.includes(ev) &&
+        !/all of the above|none of the above/i.test(opts.join(' '));
+      const key = normForMatch(q.question_text);
+      if (!ok || seen.has(key)) { discarded++; continue; }
+      seen.add(key);
+      // shuffle options so the answer isn't always in the same slot
+      const shuffled = [...opts].sort(() => Math.random() - 0.5);
+      out.push({
+        question_text: String(q.question_text).trim(),
+        options: shuffled,
+        correct_answer: ans,
+        explanation: String(q.explanation || '').trim(),
+        evidence: String(q.evidence || '').trim(),
+        difficulty: ['easy', 'medium', 'hard'].includes(q.difficulty) ? q.difficulty : 'medium',
+      });
+    }
+  }
+  if (!out.length) throw new Error(blockedPassages ? 'BLOCKED' : 'NOTHING_VERIFIED');
+  return { questions: out.slice(0, want), discarded: discarded + Math.max(0, out.length - want), blockedPassages };
+}
+
 module.exports = {
   analyzeProctoringEvent,
   generateQuestionsWithAI,
@@ -1254,5 +1395,7 @@ module.exports = {
   qualityCheckDiagram,
   classifyQuestionTopics,
   parseGeminiError,
+  summarizeTextbook,
+  generateTextbookQuestions,
   EXPLANATION_BLOCKED_MARKER,
 };

@@ -242,6 +242,10 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(morgan('combined'));
 
+// Textbooks are NOT public files: they are opened through signed, short-lived
+// links from /api/textbooks (so paid books can't be shared by a plain URL).
+app.use('/uploads/textbooks', (req, res) => res.status(403).json({ error: 'Open books from the StudyNavo Library.' }));
+
 // Static uploads
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 

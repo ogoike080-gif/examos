@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import toast from 'react-hot-toast';
-import { textbookAPI, syllabusAPI } from '../../utils/api';
+import { textbookAPI, syllabusAPI, openTextbook } from '../../utils/api';
 
 const cardS = { background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: 'var(--r-xl)', padding: '18px' };
 const inputS = { width: '100%', padding: '8px 10px', borderRadius: 'var(--r)', border: '1.5px solid var(--border-md)', background: 'var(--bg-raised)', color: 'var(--text-primary)', fontFamily: 'var(--font-body)', fontSize: 13 };
@@ -136,6 +136,8 @@ export default function TextbookLibraryPage() {
               <button onClick={() => deleteBook(selectedBook.textbook.id)} style={{ background: 'none', border: 'none', color: 'var(--danger)', fontSize: 12, cursor: 'pointer' }}>Delete Textbook</button>
             </div>
 
+            <AIPanel key={selectedBook.textbook.id} book={selectedBook.textbook} chapters={selectedBook.chapters} />
+
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <label style={{ ...labelS, marginBottom: 0 }}>Chapters</label>
               <button onClick={addChapter} style={{ background: 'none', border: 'none', color: 'var(--brand-light)', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>+ Add Chapter</button>
@@ -153,6 +155,141 @@ export default function TextbookLibraryPage() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// ── AI Summary + Possible Questions ─────────────────────────────────────────
+function AIPanel({ book, chapters }) {
+  const [scope, setScope] = useState('');            // '' = whole book, else chapter id
+  const [count, setCount] = useState(10);
+  const [busy, setBusy] = useState('');              // '', 'summary', 'questions'
+  const [data, setData] = useState({ summaries: [], questions: [] });
+  const [draftText, setDraftText] = useState('');
+  const [showQs, setShowQs] = useState(true);
+
+  const load = () => textbookAPI.ai(book.id).then(r => setData(r.data)).catch(() => {});
+  useEffect(() => { load(); }, [book.id]);
+
+  const current = data.summaries.find(s => s.scope === (scope || 'book'));
+  useEffect(() => { setDraftText(current?.summary || ''); }, [current?.summary, scope]);
+
+  const errMsg = (e, fallback) => e.response?.data?.error || fallback;
+
+  const doSummary = async () => {
+    setBusy('summary');
+    const t = toast.loading('Reading the book and writing a summary… this can take 1–2 minutes');
+    try {
+      const r = await textbookAPI.summarize(book.id, scope || undefined);
+      toast.success(r.data.parts_skipped ? `Summary ready (${r.data.parts_skipped} part(s) skipped by the AI filter)` : 'Summary ready. Check it, then publish.', { id: t });
+      await load();
+    } catch (e) { toast.error(errMsg(e, 'Could not write the summary'), { id: t }); }
+    finally { setBusy(''); }
+  };
+
+  const doQuestions = async () => {
+    setBusy('questions');
+    const t = toast.loading('Writing and checking questions… this can take 1–2 minutes');
+    try {
+      const r = await textbookAPI.generateQuestions(book.id, count, scope || undefined);
+      toast.success(r.data.message + (r.data.discarded ? ` (${r.data.discarded} failed the accuracy check)` : ''), { id: t });
+      await load();
+    } catch (e) { toast.error(errMsg(e, 'Could not generate questions'), { id: t }); }
+    finally { setBusy(''); }
+  };
+
+  const saveSummary = async (published) => {
+    try {
+      await textbookAPI.saveSummary(book.id, { scope: scope || 'book', summary: draftText, ...(published !== undefined ? { published } : {}) });
+      toast.success(published === true ? 'Published to students' : published === false ? 'Hidden from students' : 'Saved');
+      load();
+    } catch (e) { toast.error(errMsg(e, 'Save failed')); }
+  };
+
+  const setStatus = async (q, status) => { try { await textbookAPI.setQuestionStatus(q.id, status); load(); } catch { toast.error('Failed'); } };
+  const del = async (q) => { if (!window.confirm('Delete this question?')) return; try { await textbookAPI.deleteQuestion(q.id); load(); } catch { toast.error('Failed'); } };
+  const publishAll = async () => { try { const r = await textbookAPI.publishAllQuestions(book.id); toast.success(r.data.message); load(); } catch { toast.error('Failed'); } };
+  const openFile = async () => { try { await openTextbook(book.id); } catch (e) { toast.error(errMsg(e, 'Could not open the file')); } };
+
+  const drafts = data.questions.filter(q => q.status !== 'published').length;
+  const btn = (bg, disabled) => ({ padding: '8px 14px', borderRadius: 'var(--r-lg)', border: 'none', background: disabled ? 'var(--bg-raised)' : bg, color: disabled ? 'var(--text-muted)' : '#fff', fontWeight: 700, fontSize: 13, cursor: disabled ? 'not-allowed' : 'pointer' });
+
+  return (
+    <div style={{ marginBottom: 16, padding: 12, background: 'var(--bg-raised)', borderRadius: 'var(--r)' }}>
+      <label style={labelS}>AI study tools</label>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 10 }}>
+        <select style={{ ...inputS, width: 'auto', minWidth: 150 }} value={scope} onChange={e => setScope(e.target.value)}>
+          <option value="">Whole book</option>
+          {chapters.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
+        </select>
+        <button onClick={doSummary} disabled={!!busy} style={btn('var(--brand-light)', !!busy)}>
+          {busy === 'summary' ? 'Writing…' : '📝 Summary'}
+        </button>
+        <select style={{ ...inputS, width: 'auto' }} value={count} onChange={e => setCount(Number(e.target.value))} disabled={!!busy}>
+          {[5, 10, 15, 20, 30].map(n => <option key={n} value={n}>{n} questions</option>)}
+        </select>
+        <button onClick={doQuestions} disabled={!!busy} style={btn('var(--success)', !!busy)}>
+          {busy === 'questions' ? 'Working…' : '🧠 Possible Questions'}
+        </button>
+        <button onClick={openFile} style={{ ...btn('var(--bg-surface)'), color: 'var(--text-secondary)', border: '1px solid var(--border)' }}>📂 Open file</button>
+      </div>
+      <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 10 }}>
+        Both need the book's text to be extracted (PDF/DOCX/TXT). Nothing reaches students until you publish it. Questions that quote the book wrongly are thrown away automatically.
+      </p>
+
+      {/* Summary */}
+      {current && (
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <label style={{ ...labelS, marginBottom: 0 }}>
+              Summary {scope ? '(chapter)' : '(whole book)'} · {current.published ? '✅ visible to students' : '🔒 draft'}
+            </label>
+          </div>
+          <textarea value={draftText} onChange={e => setDraftText(e.target.value)} rows={10}
+            style={{ ...inputS, resize: 'vertical', lineHeight: 1.5 }} />
+          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+            <button onClick={() => saveSummary()} style={btn('var(--brand-light)')}>Save edits</button>
+            {current.published
+              ? <button onClick={() => saveSummary(false)} style={{ ...btn('var(--bg-surface)'), color: 'var(--text-secondary)', border: '1px solid var(--border)' }}>Hide from students</button>
+              : <button onClick={() => saveSummary(true)} style={btn('var(--success)')}>Publish to students</button>}
+          </div>
+        </div>
+      )}
+
+      {/* Possible questions */}
+      {data.questions.length > 0 && (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <label style={{ ...labelS, marginBottom: 0, cursor: 'pointer' }} onClick={() => setShowQs(v => !v)}>
+              Possible questions ({data.questions.length}) {showQs ? '▾' : '▸'}
+            </label>
+            {drafts > 0 && <button onClick={publishAll} style={btn('var(--success)')}>Publish all {drafts} draft{drafts !== 1 ? 's' : ''}</button>}
+          </div>
+          {showQs && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 420, overflowY: 'auto' }}>
+              {data.questions.map((q, i) => (
+                <div key={q.id} style={{ padding: 10, background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: 'var(--r)' }}>
+                  <p style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>{i + 1}. {q.question_text}</p>
+                  {q.options.map((o, k) => (
+                    <p key={k} style={{ fontSize: 12.5, padding: '2px 0', color: o === q.correct_answer ? 'var(--success)' : 'var(--text-secondary)', fontWeight: o === q.correct_answer ? 700 : 400 }}>
+                      {String.fromCharCode(65 + k)}. {o}{o === q.correct_answer ? '  ✓' : ''}
+                    </p>
+                  ))}
+                  {q.explanation && <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>💡 {q.explanation}</p>}
+                  {q.evidence && <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, fontStyle: 'italic' }}>From the book: "{q.evidence}"</p>}
+                  <div style={{ display: 'flex', gap: 10, marginTop: 8, alignItems: 'center' }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: q.status === 'published' ? 'var(--success)' : 'var(--text-muted)' }}>{q.status === 'published' ? '✅ Published' : '🔒 Draft'}</span>
+                    <button onClick={() => setStatus(q, q.status === 'published' ? 'draft' : 'published')} style={{ background: 'none', border: 'none', color: 'var(--brand-light)', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+                      {q.status === 'published' ? 'Unpublish' : 'Publish'}
+                    </button>
+                    <button onClick={() => del(q)} style={{ background: 'none', border: 'none', color: 'var(--danger)', fontSize: 12, cursor: 'pointer' }}>Delete</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

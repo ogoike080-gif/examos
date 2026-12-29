@@ -10,7 +10,10 @@ const fs = require('fs');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { getDB } = require('../models/db');
+const jwt = require('jsonwebtoken');
 const { authenticate, authorize } = require('../middleware/auth');
+const { hasExamAccess } = require('../services/examAccess');
+const { summarizeTextbook, generateTextbookQuestions, parseGeminiError } = require('../ai/questionGenerator');
 
 const router = express.Router();
 const ADMIN_ROLES = ['superadmin', 'admin', 'examiner']; // teachers included, per spec section 8
@@ -123,6 +126,308 @@ router.get('/', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ═══════════════ AI SUMMARY + POSSIBLE QUESTIONS (admin) ══════════════════════
+
+const FILE_SECRET = process.env.JWT_SECRET || 'examos-super-secret-key-2026';
+const PUBLIC_BASE = () => String(process.env.PUBLIC_API_URL || process.env.CLIENT_URL || 'https://studynavo.com').replace(/\/+$/, '');
+const busy = new Set(); // stops a double-click from running the same AI job twice
+
+async function ensureAITables(db) {
+  await db.execute(`CREATE TABLE IF NOT EXISTS textbook_summaries (
+    id VARCHAR(36) PRIMARY KEY,
+    textbook_id VARCHAR(36) NOT NULL,
+    scope VARCHAR(40) NOT NULL DEFAULT 'book',
+    summary LONGTEXT NOT NULL,
+    published TINYINT(1) NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_tb_scope (textbook_id, scope)
+  )`);
+  await db.execute(`CREATE TABLE IF NOT EXISTS textbook_questions (
+    id VARCHAR(36) PRIMARY KEY,
+    textbook_id VARCHAR(36) NOT NULL,
+    chapter_id VARCHAR(36) NULL,
+    question_text TEXT NOT NULL,
+    options TEXT NOT NULL,
+    correct_answer TEXT NOT NULL,
+    explanation TEXT NULL,
+    evidence TEXT NULL,
+    difficulty VARCHAR(10) DEFAULT 'medium',
+    status VARCHAR(12) NOT NULL DEFAULT 'draft',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_tq_book (textbook_id, status)
+  )`);
+}
+
+// The text the AI should read: the whole book, or one chapter (estimated from
+// its page range, since extracted text has no page markers).
+async function textFor(db, tb, chapterId) {
+  let text = tb.extracted_text || '';
+  if (!text && tb.file_type === 'txt') {
+    try { text = fs.readFileSync(path.join(UPLOAD_DIR, tb.file_path), 'utf8'); } catch { /* handled below */ }
+  }
+  if (!text) {
+    const e = new Error(tb.extraction_status === 'pending' ? 'EXTRACTING' : 'NO_TEXT');
+    throw e;
+  }
+  let scopeLabel = '', approx = false;
+  if (chapterId) {
+    const [rows] = await db.execute('SELECT * FROM textbook_chapters WHERE id=? AND textbook_id=?', [chapterId, tb.id]);
+    const c = rows[0];
+    if (!c) { const e = new Error('NO_CHAPTER'); throw e; }
+    scopeLabel = `chapter: ${c.title}`;
+    if (c.start_page && tb.page_count) {
+      const [next] = await db.execute(
+        'SELECT MIN(start_page) n FROM textbook_chapters WHERE textbook_id=? AND start_page > ?', [tb.id, c.start_page]);
+      const endPage = c.end_page || (next[0]?.n ? next[0].n - 1 : tb.page_count);
+      const a = Math.floor(((c.start_page - 1) / tb.page_count) * text.length);
+      const b = Math.ceil((endPage / tb.page_count) * text.length);
+      text = text.slice(Math.max(0, a), Math.min(text.length, b));
+      approx = true;
+    }
+  }
+  return { text, scopeLabel, approx };
+}
+
+function aiFail(res, err) {
+  const m = err?.message || '';
+  if (m === 'EXTRACTING') return res.status(409).json({ error: 'The book text is still being extracted. Try again in a minute.' });
+  if (m === 'NO_TEXT') return res.status(422).json({ error: 'No readable text was found in this file (it may be a scanned PDF of pictures). Upload a text-based PDF, a DOCX or a TXT version instead.' });
+  if (m === 'NO_CHAPTER') return res.status(404).json({ error: 'Chapter not found' });
+  if (m === 'BLOCKED') return res.status(422).json({ error: "Gemini's safety filter refused this text (common with copyrighted novels). Try a single chapter instead of the whole book, or try again later." });
+  if (m === 'NOTHING_VERIFIED') return res.status(422).json({ error: 'No question passed the accuracy check this time. Try again, or pick a chapter.' });
+  const g = parseGeminiError(err);
+  if (g.isQuotaExceeded) return res.status(429).json({ error: `AI limit reached for now. Try again in about ${g.retryDelaySeconds || 60} seconds.`, retry_after: g.retryDelaySeconds || 60 });
+  console.error('textbook AI error:', m);
+  return res.status(500).json({ error: g.message || m || 'AI request failed' });
+}
+
+async function loadBook(db, id) {
+  const [rows] = await db.execute('SELECT * FROM textbooks WHERE id=?', [id]);
+  return rows[0] || null;
+}
+
+// POST /api/textbooks/:id/summarize   { chapter_id? }
+router.post('/:id/summarize', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  const scope = req.body?.chapter_id || 'book';
+  const key = `sum:${req.params.id}:${scope}`;
+  if (busy.has(key)) return res.status(409).json({ error: 'A summary is already being written for this. Please wait.' });
+  busy.add(key);
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const tb = await loadBook(db, req.params.id);
+    if (!tb) return res.status(404).json({ error: 'Textbook not found' });
+    const src = await textFor(db, tb, req.body?.chapter_id);
+    const r = await summarizeTextbook({ title: tb.title, author: tb.author, text: src.text, scopeLabel: src.scopeLabel });
+    await db.execute(
+      `INSERT INTO textbook_summaries (id, textbook_id, scope, summary, published) VALUES (?,?,?,?,0)
+       ON DUPLICATE KEY UPDATE summary=VALUES(summary), published=0`,
+      [uuidv4(), tb.id, scope, r.summary]
+    );
+    res.json({ scope, summary: r.summary, parts_read: r.partsRead, parts_skipped: r.partsSkipped, approximate: src.approx });
+  } catch (err) { aiFail(res, err); }
+  finally { busy.delete(key); }
+});
+
+// POST /api/textbooks/:id/generate-questions   { count?, chapter_id? }
+router.post('/:id/generate-questions', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  const key = `q:${req.params.id}`;
+  if (busy.has(key)) return res.status(409).json({ error: 'Questions are already being generated for this book. Please wait.' });
+  busy.add(key);
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const tb = await loadBook(db, req.params.id);
+    if (!tb) return res.status(404).json({ error: 'Textbook not found' });
+    const src = await textFor(db, tb, req.body?.chapter_id);
+    const r = await generateTextbookQuestions({
+      title: tb.title, author: tb.author, text: src.text, count: req.body?.count, scopeLabel: src.scopeLabel,
+    });
+    for (const q of r.questions) {
+      await db.execute(
+        `INSERT INTO textbook_questions (id, textbook_id, chapter_id, question_text, options, correct_answer, explanation, evidence, difficulty, status)
+         VALUES (?,?,?,?,?,?,?,?,?, 'draft')`,
+        [uuidv4(), tb.id, req.body?.chapter_id || null, q.question_text, JSON.stringify(q.options),
+         q.correct_answer, q.explanation || null, q.evidence || null, q.difficulty]
+      );
+    }
+    res.json({ inserted: r.questions.length, discarded: r.discarded, approximate: src.approx,
+      message: `${r.questions.length} question(s) added as drafts. Review them, then publish.` });
+  } catch (err) { aiFail(res, err); }
+  finally { busy.delete(key); }
+});
+
+// GET /api/textbooks/:id/ai — everything the admin panel needs
+router.get('/:id/ai', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const [summaries] = await db.execute('SELECT scope, summary, published, updated_at FROM textbook_summaries WHERE textbook_id=?', [req.params.id]);
+    const [qs] = await db.execute('SELECT * FROM textbook_questions WHERE textbook_id=? ORDER BY created_at DESC, id', [req.params.id]);
+    res.json({
+      summaries,
+      questions: qs.map(q => ({ ...q, options: safeJSON(q.options) })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+function safeJSON(v) { try { const a = JSON.parse(v); return Array.isArray(a) ? a : []; } catch { return []; } }
+
+// PUT /api/textbooks/:id/summary   { scope?, summary?, published? }
+router.put('/:id/summary', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const scope = req.body?.scope || 'book';
+    const [rows] = await db.execute('SELECT id FROM textbook_summaries WHERE textbook_id=? AND scope=?', [req.params.id, scope]);
+    if (!rows[0]) return res.status(404).json({ error: 'No summary yet. Press Summary first.' });
+    if (typeof req.body.summary === 'string' && req.body.summary.trim()) {
+      await db.execute('UPDATE textbook_summaries SET summary=? WHERE id=?', [req.body.summary.trim(), rows[0].id]);
+    }
+    if (req.body.published !== undefined) {
+      await db.execute('UPDATE textbook_summaries SET published=? WHERE id=?', [req.body.published ? 1 : 0, rows[0].id]);
+    }
+    res.json({ message: 'Saved' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// PUT /api/textbooks/ai-questions/:qid   { status: 'draft' | 'published' }
+router.put('/ai-questions/:qid', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  try {
+    const status = req.body?.status;
+    if (!['draft', 'published'].includes(status)) return res.status(400).json({ error: 'status must be draft or published' });
+    await getDB().execute('UPDATE textbook_questions SET status=? WHERE id=?', [status, req.params.qid]);
+    res.json({ message: 'Updated' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+router.delete('/ai-questions/:qid', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  try {
+    await getDB().execute('DELETE FROM textbook_questions WHERE id=?', [req.params.qid]);
+    res.json({ message: 'Deleted' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+router.post('/:id/ai-questions/publish-all', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  try {
+    const [r] = await getDB().execute("UPDATE textbook_questions SET status='published' WHERE textbook_id=? AND status='draft'", [req.params.id]);
+    res.json({ message: `Published ${r.affectedRows} question(s)`, published: r.affectedRows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ═══════════════ STUDENT ACCESS: library, summaries, secure reading ═════════════
+
+// Can this user read this book? Books with no exam body are open to any signed-in
+// student. Books tagged to an exam body need that body unlocked (same rule as
+// practice), or a school/full-access plan. Staff always can.
+async function canRead(db, user, tb) {
+  if (!user) return false;
+  if (user.role !== 'candidate') return true;
+  if (!tb.exam_body_id) return true;
+  const [rows] = await db.execute('SELECT code, name FROM exam_bodies WHERE id=?', [tb.exam_body_id]);
+  const b = rows[0];
+  if (!b) return true;
+  for (const key of [b.code, b.name]) {
+    if (key && await hasExamAccess(db, user, key)) return true;
+  }
+  return false;
+}
+
+function signedFileUrl(textbookId, userId, page) {
+  const token = jwt.sign({ t: textbookId, u: userId, k: 'tbfile' }, FILE_SECRET, { expiresIn: '3h' });
+  return `${PUBLIC_BASE()}/api/textbooks/file/${token}${page ? `#page=${page}` : ''}`;
+}
+
+// GET /api/textbooks/library — what a student sees in their Library
+router.get('/library', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const [rows] = await db.execute(
+      `SELECT t.id, t.title, t.author, t.description, t.file_type, t.page_count, t.exam_body_id,
+              eb.name AS exam_body_name,
+              (SELECT COUNT(*) FROM textbook_chapters c WHERE c.textbook_id=t.id) AS chapter_count,
+              (SELECT COUNT(*) FROM textbook_summaries s WHERE s.textbook_id=t.id AND s.published=1) AS summary_count,
+              (SELECT COUNT(*) FROM textbook_questions q WHERE q.textbook_id=t.id AND q.status='published') AS question_count
+         FROM textbooks t LEFT JOIN exam_bodies eb ON eb.id=t.exam_body_id
+        ORDER BY t.title`
+    );
+    const cache = new Map();
+    const books = [];
+    for (const r of rows) {
+      const k = r.exam_body_id || '';
+      if (!cache.has(k)) cache.set(k, await canRead(db, req.user, r));
+      const { exam_body_id, ...rest } = r;
+      books.push({ ...rest, locked: !cache.get(k) });
+    }
+    res.json({ books });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/textbooks/library/:id — one book: published summaries + questions + chapters
+router.get('/library/:id', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    const tb = await loadBook(db, req.params.id);
+    if (!tb) return res.status(404).json({ error: 'Book not found' });
+    if (!(await canRead(db, req.user, tb))) {
+      const [b] = await db.execute('SELECT name, code FROM exam_bodies WHERE id=?', [tb.exam_body_id]);
+      return res.status(402).json({ code: 'EXAM_NOT_PURCHASED', exam_body: b[0]?.code || b[0]?.name || null,
+        error: `Unlock ${b[0]?.name || 'this exam'} to read this book.` });
+    }
+    const [summaries] = await db.execute(
+      `SELECT s.scope, s.summary, c.title AS chapter_title FROM textbook_summaries s
+         LEFT JOIN textbook_chapters c ON c.id = s.scope
+        WHERE s.textbook_id=? AND s.published=1 ORDER BY (s.scope='book') DESC, c.display_order`, [tb.id]);
+    const [chapters] = await db.execute(
+      'SELECT id, title, start_page FROM textbook_chapters WHERE textbook_id=? ORDER BY display_order, start_page', [tb.id]);
+    const [qs] = await db.execute(
+      "SELECT id, question_text, options, correct_answer, explanation, difficulty FROM textbook_questions WHERE textbook_id=? AND status='published' ORDER BY created_at, id", [tb.id]);
+    res.json({
+      book: { id: tb.id, title: tb.title, author: tb.author, description: tb.description, file_type: tb.file_type, page_count: tb.page_count },
+      summaries, chapters,
+      questions: qs.map(q => ({ ...q, options: safeJSON(q.options) })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/textbooks/:id/read-link?page=N — short-lived link that opens the file
+router.get('/:id/read-link', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    const tb = await loadBook(db, req.params.id);
+    if (!tb) return res.status(404).json({ error: 'Book not found' });
+    if (!(await canRead(db, req.user, tb))) return res.status(402).json({ code: 'EXAM_NOT_PURCHASED', error: 'Unlock this exam to read the book.' });
+    const page = tb.file_type === 'pdf' ? parseInt(req.query.page, 10) || null : null;
+    res.json({ url: signedFileUrl(tb.id, req.user.id, page), file_type: tb.file_type, expires_in_minutes: 180 });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// GET /api/textbooks/file/:token — serves the file. The signed token IS the
+// authorisation, so it also works from a browser tab / the app's browser window.
+router.get('/file/:token', async (req, res) => {
+  try {
+    let claims;
+    try { claims = jwt.verify(req.params.token, FILE_SECRET); }
+    catch { return res.status(401).send('This reading link has expired. Go back to StudyNavo and tap Read again.'); }
+    if (claims.k !== 'tbfile') return res.status(401).send('Invalid link');
+    const db = getDB();
+    const tb = await loadBook(db, claims.t);
+    if (!tb) return res.status(404).send('Book not found');
+    const full = path.join(UPLOAD_DIR, tb.file_path);
+    if (!fs.existsSync(full)) return res.status(404).send('The book file is no longer on the server. Please tell your teacher to upload it again.');
+    const inline = ['pdf', 'txt', 'image'].includes(tb.file_type);
+    const ext = path.extname(tb.file_path);
+    const safeName = String(tb.title).replace(/[^\w\- ]+/g, '').trim() || 'book';
+    res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${safeName}${ext}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(full);
+  } catch (err) { res.status(500).send('Could not open the file'); }
+});
+
 router.get('/:id', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
   try {
     const db = getDB();
@@ -149,6 +454,11 @@ router.delete('/:id', authenticate, authorize(...ADMIN_ROLES), async (req, res) 
     const [rows] = await db.execute('SELECT file_path FROM textbooks WHERE id=?', [req.params.id]);
     if (!rows[0]) return res.status(404).json({ error: 'Textbook not found' });
     await db.execute('DELETE FROM textbooks WHERE id=?', [req.params.id]);
+    try {
+      await ensureAITables(db);
+      await db.execute('DELETE FROM textbook_summaries WHERE textbook_id=?', [req.params.id]);
+      await db.execute('DELETE FROM textbook_questions WHERE textbook_id=?', [req.params.id]);
+    } catch { /* tables may not exist yet */ }
     const filePath = path.join(UPLOAD_DIR, rows[0].file_path);
     if (fs.existsSync(filePath)) fs.unlink(filePath, () => {});
     res.json({ message: 'Textbook deleted' });
@@ -212,14 +522,14 @@ router.put('/chapters/:chapterId/topics', authenticate, authorize(...ADMIN_ROLES
 // ═══════════════════════════ STUDENT-FACING ════════════════════════════════
 
 // GET /api/textbooks/topic/:topicId/reading — "Recommended Reading" block.
-// Returns every chapter mapped to this topic, with enough info to build the
-// direct link (file + page anchor) without sending the whole book.
+// Links are short-lived and signed (the raw /uploads/textbooks folder is no
+// longer public); books the student hasn't unlocked are left out.
 router.get('/topic/:topicId/reading', authenticate, async (req, res) => {
   try {
     const db = getDB();
     const [rows] = await db.execute(
       `SELECT c.id as chapter_id, c.title as chapter_title, c.start_page,
-              t.id as textbook_id, t.title as textbook_title, t.author, t.file_type, t.file_path
+              t.id as textbook_id, t.title as textbook_title, t.author, t.file_type, t.exam_body_id
        FROM textbook_topic_links tl
        JOIN textbook_chapters c ON tl.chapter_id = c.id
        JOIN textbooks t ON c.textbook_id = t.id
@@ -227,16 +537,19 @@ router.get('/topic/:topicId/reading', authenticate, async (req, res) => {
        ORDER BY t.title, c.display_order`,
       [req.params.topicId]
     );
-    const reading = rows.map(r => ({
-      chapter_id: r.chapter_id,
-      chapter_title: r.chapter_title,
-      textbook_title: r.textbook_title,
-      author: r.author,
-      file_type: r.file_type,
-      // #page=N is honored by browser-native PDF viewers; for non-PDF types
-      // this just opens the file and the student navigates manually.
-      url: `/uploads/textbooks/${r.file_path}${r.file_type === 'pdf' && r.start_page ? `#page=${r.start_page}` : ''}`,
-    }));
+    const reading = [];
+    for (const r of rows) {
+      if (!(await canRead(db, req.user, r))) continue;
+      reading.push({
+        chapter_id: r.chapter_id,
+        chapter_title: r.chapter_title,
+        textbook_id: r.textbook_id,
+        textbook_title: r.textbook_title,
+        author: r.author,
+        file_type: r.file_type,
+        url: signedFileUrl(r.textbook_id, req.user.id, r.file_type === 'pdf' ? r.start_page : null),
+      });
+    }
     res.json({ reading });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

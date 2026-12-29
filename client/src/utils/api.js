@@ -284,7 +284,34 @@ export const textbookAPI = {
   setChapterTopics: (chapterId, topicIds) => axios.put(`${API}/textbooks/chapters/${chapterId}/topics`, { topic_ids: topicIds }),
   // Student-facing
   recommendedReading: (topicId) => axios.get(`${API}/textbooks/topic/${topicId}/reading`),
+  library: () => axios.get(`${API}/textbooks/library`),
+  libraryBook: (id) => axios.get(`${API}/textbooks/library/${id}`),
+  readLink: (id, page) => axios.get(`${API}/textbooks/${id}/read-link`, { params: page ? { page } : {} }),
+  // Admin: AI summary + possible questions
+  ai: (id) => axios.get(`${API}/textbooks/${id}/ai`),
+  summarize: (id, chapterId) => axios.post(`${API}/textbooks/${id}/summarize`, chapterId ? { chapter_id: chapterId } : {}, { timeout: 300000 }),
+  generateQuestions: (id, count, chapterId) => axios.post(`${API}/textbooks/${id}/generate-questions`, { count, ...(chapterId ? { chapter_id: chapterId } : {}) }, { timeout: 300000 }),
+  saveSummary: (id, data) => axios.put(`${API}/textbooks/${id}/summary`, data),
+  setQuestionStatus: (qid, status) => axios.put(`${API}/textbooks/ai-questions/${qid}`, { status }),
+  deleteQuestion: (qid) => axios.delete(`${API}/textbooks/ai-questions/${qid}`),
+  publishAllQuestions: (id) => axios.post(`${API}/textbooks/${id}/ai-questions/publish-all`),
 };
+
+// Opens a textbook through a short-lived signed link: in a new tab on the web,
+// in the in-app browser window inside the Android app.
+export async function openTextbook(id, page) {
+  const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+  let tab = null;
+  if (!native) tab = window.open('', '_blank');   // opened first so pop-up blockers allow it
+  try {
+    const r = await textbookAPI.readLink(id, page);
+    if (native) {
+      const Browser = (window.Capacitor.Plugins && window.Capacitor.Plugins.Browser) || window.Capacitor.registerPlugin('Browser');
+      await Browser.open({ url: r.data.url });
+    } else if (tab) tab.location.href = r.data.url;
+    else window.location.href = r.data.url;
+  } catch (e) { if (tab) tab.close(); throw e; }
+}
 
 // ── SETTINGS ──────────────────────────────────────────────────
 export const settingsAPI = {
