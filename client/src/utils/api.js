@@ -295,6 +295,9 @@ export const textbookAPI = {
   setQuestionStatus: (qid, status) => axios.put(`${API}/textbooks/ai-questions/${qid}`, { status }),
   deleteQuestion: (qid) => axios.delete(`${API}/textbooks/ai-questions/${qid}`),
   publishAllQuestions: (id) => axios.post(`${API}/textbooks/${id}/ai-questions/publish-all`),
+  prepare: (id, count, publish) => axios.post(`${API}/textbooks/${id}/prepare`, { count, publish }),
+  prepareStatus: (id) => axios.get(`${API}/textbooks/${id}/prepare-status`),
+  readPage: (id, page) => axios.get(`${API}/textbooks/library/${id}/read`, { params: { page } }),
 };
 
 // Opens a textbook through a short-lived signed link: in a new tab on the web,

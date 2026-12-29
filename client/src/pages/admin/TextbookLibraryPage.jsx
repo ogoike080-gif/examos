@@ -14,6 +14,7 @@ export default function TextbookLibraryPage() {
   const [uploading, setUploading] = useState(false);
   const [meta, setMeta] = useState({ title: '', author: '', description: '', exam_body_id: '' });
   const [loading, setLoading] = useState(true);
+  const [autoPrep, setAutoPrep] = useState(true);
 
   useEffect(() => {
     Promise.all([textbookAPI.list(), syllabusAPI.examBodies()])
@@ -29,8 +30,8 @@ export default function TextbookLibraryPage() {
     if (!meta.title.trim()) { toast.error('Add a title before choosing a file'); return; }
     setUploading(true);
     try {
-      await textbookAPI.upload(file, meta);
-      toast.success('Textbook uploaded — text extraction runs in the background for PDF/DOCX');
+      await textbookAPI.upload(file, { ...meta, auto_prepare: autoPrep ? '1' : '' });
+      toast.success(autoPrep ? 'Uploaded. The summary and questions are being prepared automatically. Open the book in a few minutes.' : 'Textbook uploaded — text extraction runs in the background for PDF/DOCX');
       setMeta({ title: '', author: '', description: '', exam_body_id: '' });
       reload();
     } catch (err) {
@@ -100,6 +101,10 @@ export default function TextbookLibraryPage() {
           {uploading ? 'Uploading…' : 'Choose File & Upload'}
         </button>
         <span style={{ marginLeft: 10, fontSize: 12, color: 'var(--text-muted)' }}>PDF, DOCX, PPTX, TXT, or images — up to 100MB</span>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, fontSize: 13, cursor: 'pointer' }}>
+          <input type="checkbox" checked={autoPrep} onChange={e => setAutoPrep(e.target.checked)} />
+          Prepare for students automatically after upload (summary + 15 questions, published)
+        </label>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: selectedBook ? '1fr 1.3fr' : '1fr', gap: 16 }}>
@@ -167,9 +172,39 @@ function AIPanel({ book, chapters }) {
   const [data, setData] = useState({ summaries: [], questions: [] });
   const [draftText, setDraftText] = useState('');
   const [showQs, setShowQs] = useState(true);
+  const [autoPublish, setAutoPublish] = useState(true);
+  const [job, setJob] = useState(null);
 
   const load = () => textbookAPI.ai(book.id).then(r => setData(r.data)).catch(() => {});
   useEffect(() => { load(); }, [book.id]);
+
+  // Poll the one-click pipeline while it runs (it also runs by itself after an upload).
+  useEffect(() => {
+    let stop = false, timer;
+    const tick = async () => {
+      try {
+        const r = await textbookAPI.prepareStatus(book.id);
+        if (stop) return;
+        setJob(prev => { if (prev?.status === 'running' && r.data.job.status !== 'running') load(); return r.data.job; });
+        if (r.data.job.status === 'running') timer = setTimeout(tick, 4000);
+      } catch { /* ignore */ }
+    };
+    tick();
+    return () => { stop = true; clearTimeout(timer); };
+  }, [book.id]);
+
+  const startPrepare = async () => {
+    try {
+      const r = await textbookAPI.prepare(book.id, count, autoPublish);
+      setJob(r.data.job);
+      const poll = async () => {
+        const st = await textbookAPI.prepareStatus(book.id);
+        setJob(st.data.job);
+        if (st.data.job.status === 'running') setTimeout(poll, 4000); else load();
+      };
+      setTimeout(poll, 4000);
+    } catch (e) { toast.error(e.response?.data?.error || 'Could not start'); }
+  };
 
   const current = data.summaries.find(s => s.scope === (scope || 'book'));
   useEffect(() => { setDraftText(current?.summary || ''); }, [current?.summary, scope]);
@@ -216,7 +251,39 @@ function AIPanel({ book, chapters }) {
 
   return (
     <div style={{ marginBottom: 16, padding: 12, background: 'var(--bg-raised)', borderRadius: 'var(--r)' }}>
-      <label style={labelS}>AI study tools</label>
+      <label style={labelS}>Prepare for students</label>
+      <div style={{ padding: 10, background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: 'var(--r)', marginBottom: 14 }}>
+        <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+          One click: writes the summary, creates checked practice questions, and publishes both so students can read the book, read the summary and attempt the questions.
+        </p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+          <button onClick={startPrepare} disabled={job?.status === 'running'}
+            style={{ padding: '9px 16px', borderRadius: 'var(--r-lg)', border: 'none', background: job?.status === 'running' ? 'var(--bg-raised)' : 'var(--brand-light)', color: job?.status === 'running' ? 'var(--text-muted)' : '#fff', fontWeight: 800, fontSize: 13, cursor: job?.status === 'running' ? 'not-allowed' : 'pointer' }}>
+            {job?.status === 'running' ? '⏳ Working…' : '🚀 Prepare for students'}
+          </button>
+          <select style={{ ...inputS, width: 'auto' }} value={count} onChange={e => setCount(Number(e.target.value))}>
+            {[10, 15, 20, 30].map(n => <option key={n} value={n}>{n} questions</option>)}
+          </select>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input type="checkbox" checked={autoPublish} onChange={e => setAutoPublish(e.target.checked)} /> Publish automatically
+          </label>
+        </div>
+        {job && job.status !== 'idle' && (
+          <div style={{ marginTop: 10, fontSize: 12.5 }}>
+            {job.status === 'running' && <p style={{ color: 'var(--text-secondary)' }}>⏳ {job.step} (you can leave this page; it keeps running)</p>}
+            {job.status === 'done' && (
+              <p style={{ color: 'var(--success)', fontWeight: 700 }}>
+                ✅ Done{job.summary ? ' · summary ready' : ''}{job.questions ? ` · ${job.questions} question${job.questions !== 1 ? 's' : ''}` : ''}{job.publish ? ' · published to students' : ' · saved as drafts'}
+              </p>
+            )}
+            {job.status === 'failed' && <p style={{ color: 'var(--danger)', fontWeight: 700 }}>❌ {job.error}</p>}
+            {job.summary_error && <p style={{ color: 'var(--danger)' }}>Summary: {job.summary_error}</p>}
+            {job.questions_error && <p style={{ color: 'var(--danger)' }}>Questions: {job.questions_error}</p>}
+          </div>
+        )}
+      </div>
+
+      <label style={labelS}>AI study tools (manual)</label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 10 }}>
         <select style={{ ...inputS, width: 'auto', minWidth: 150 }} value={scope} onChange={e => setScope(e.target.value)}>
           <option value="">Whole book</option>

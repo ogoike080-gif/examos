@@ -71,8 +71,14 @@ router.post('/', authenticate, authorize(...ADMIN_ROLES), (req, res) => {
     // upload succeed. The admin UI polls extraction_status.
     res.status(201).json({ id, message: 'Textbook uploaded', extraction_status: needsExtraction ? 'pending' : 'not_applicable' });
 
+    // "Prepare for students" pipeline can start by itself once the text is ready.
+    const auto = ['1', 'true', 'on'].includes(String(req.body.auto_prepare || '').toLowerCase());
     if (needsExtraction) {
-      extractText(id, path.join(UPLOAD_DIR, req.file.filename), fileType).catch(e => console.error('textbook extraction error:', e.message));
+      extractText(id, path.join(UPLOAD_DIR, req.file.filename), fileType)
+        .catch(e => console.error('textbook extraction error:', e.message))
+        .then(() => { if (auto) runPipeline(id, { count: 15, publish: true }).catch(e => console.error('pipeline error:', e.message)); });
+    } else if (auto) {
+      runPipeline(id, { count: 15, publish: true }).catch(e => console.error('pipeline error:', e.message));
     }
   });
 });
@@ -189,18 +195,19 @@ async function textFor(db, tb, chapterId) {
   return { text, scopeLabel, approx };
 }
 
-function aiFail(res, err) {
+function aiMessage(err) {
   const m = err?.message || '';
-  if (m === 'EXTRACTING') return res.status(409).json({ error: 'The book text is still being extracted. Try again in a minute.' });
-  if (m === 'NO_TEXT') return res.status(422).json({ error: 'No readable text was found in this file (it may be a scanned PDF of pictures). Upload a text-based PDF, a DOCX or a TXT version instead.' });
-  if (m === 'NO_CHAPTER') return res.status(404).json({ error: 'Chapter not found' });
-  if (m === 'BLOCKED') return res.status(422).json({ error: "Gemini's safety filter refused this text (common with copyrighted novels). Try a single chapter instead of the whole book, or try again later." });
-  if (m === 'NOTHING_VERIFIED') return res.status(422).json({ error: 'No question passed the accuracy check this time. Try again, or pick a chapter.' });
+  if (m === 'EXTRACTING') return { status: 409, error: 'The book text is still being extracted. Try again in a minute.' };
+  if (m === 'NO_TEXT') return { status: 422, error: 'No readable text was found in this file (it may be a scanned PDF of pictures). Upload a text-based PDF, a DOCX or a TXT version instead.' };
+  if (m === 'NO_CHAPTER') return { status: 404, error: 'Chapter not found' };
+  if (m === 'BLOCKED') return { status: 422, error: "Gemini's safety filter refused this text (common with copyrighted novels). Try a single chapter instead of the whole book, or try again later." };
+  if (m === 'NOTHING_VERIFIED') return { status: 422, error: 'No question passed the accuracy check this time. Try again, or pick a chapter.' };
   const g = parseGeminiError(err);
-  if (g.isQuotaExceeded) return res.status(429).json({ error: `AI limit reached for now. Try again in about ${g.retryDelaySeconds || 60} seconds.`, retry_after: g.retryDelaySeconds || 60 });
+  if (g.isQuotaExceeded) return { status: 429, error: `AI limit reached for now. Try again in about ${g.retryDelaySeconds || 60} seconds.`, retry_after: g.retryDelaySeconds || 60 };
   console.error('textbook AI error:', m);
-  return res.status(500).json({ error: g.message || m || 'AI request failed' });
+  return { status: 500, error: g.message || m || 'AI request failed' };
 }
+function aiFail(res, err) { const r = aiMessage(err); return res.status(r.status).json({ error: r.error, ...(r.retry_after ? { retry_after: r.retry_after } : {}) }); }
 
 async function loadBook(db, id) {
   const [rows] = await db.execute('SELECT * FROM textbooks WHERE id=?', [id]);
@@ -316,6 +323,133 @@ router.post('/:id/ai-questions/publish-all', authenticate, authorize(...ADMIN_RO
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ═══════════════ ONE-CLICK PIPELINE: summary → questions → publish ══════════════
+// Runs in the background (a big book takes minutes), so the admin page polls
+// /prepare-status instead of waiting on one long request. Jobs live in memory:
+// a server restart mid-run just means pressing the button again.
+const jobs = new Map();
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/g, ' ').trim();
+
+async function runPipeline(bookId, { count = 15, publish = true } = {}) {
+  const existing = jobs.get(bookId);
+  if (existing && existing.status === 'running') return existing;
+  const job = { status: 'running', step: 'Starting…', steps: [], publish, started_at: Date.now() };
+  jobs.set(bookId, job);
+  const note = (m) => { job.step = m; job.steps.push(m); };
+  try {
+    const db = getDB();
+    await ensureAITables(db);
+    let tb = await loadBook(db, bookId);
+    if (!tb) throw new Error('Textbook not found');
+
+    note('Waiting for the book text to be ready');
+    for (let i = 0; i < 36 && tb.extraction_status === 'pending'; i++) { await sleep(5000); tb = await loadBook(db, bookId); }
+
+    note('Reading the book');
+    const src = await textFor(db, tb, null);
+
+    // 1) Summary
+    try {
+      note('Writing the summary (1–2 minutes)');
+      const r = await summarizeTextbook({ title: tb.title, author: tb.author, text: src.text });
+      await db.execute(
+        `INSERT INTO textbook_summaries (id, textbook_id, scope, summary, published) VALUES (?,?, 'book', ?, ?)
+         ON DUPLICATE KEY UPDATE summary=VALUES(summary), published=VALUES(published)`,
+        [uuidv4(), tb.id, r.summary, publish ? 1 : 0]);
+      job.summary = true;
+    } catch (e) { job.summary_error = aiMessage(e).error; }
+
+    // 2) Questions (skipping any identical to ones already saved for this book)
+    try {
+      note('Writing and checking questions (1–2 minutes)');
+      const [have] = await db.execute('SELECT question_text FROM textbook_questions WHERE textbook_id=?', [tb.id]);
+      const seen = new Set(have.map(h => norm(h.question_text)));
+      const r = await generateTextbookQuestions({ title: tb.title, author: tb.author, text: src.text, count });
+      let added = 0;
+      for (const q of r.questions) {
+        if (seen.has(norm(q.question_text))) continue;
+        await db.execute(
+          `INSERT INTO textbook_questions (id, textbook_id, chapter_id, question_text, options, correct_answer, explanation, evidence, difficulty, status)
+           VALUES (?,?,NULL,?,?,?,?,?,?,?)`,
+          [uuidv4(), tb.id, q.question_text, JSON.stringify(q.options), q.correct_answer, q.explanation || null,
+           q.evidence || null, q.difficulty, publish ? 'published' : 'draft']);
+        added++;
+      }
+      job.questions = added;
+      job.discarded = r.discarded;
+    } catch (e) { job.questions_error = aiMessage(e).error; }
+
+    note('Done');
+    job.status = (job.summary || job.questions) ? 'done' : 'failed';
+    if (job.status === 'failed') job.error = job.summary_error || job.questions_error || 'Nothing could be prepared';
+  } catch (e) {
+    job.status = 'failed';
+    job.error = aiMessage(e).error;
+  }
+  job.finished_at = Date.now();
+  return job;
+}
+
+// POST /api/textbooks/:id/prepare   { count?, publish? }  → returns at once
+router.post('/:id/prepare', authenticate, authorize(...ADMIN_ROLES), async (req, res) => {
+  const cur = jobs.get(req.params.id);
+  if (cur && cur.status === 'running') return res.status(409).json({ error: 'This book is already being prepared.', job: cur });
+  const count = Math.max(5, Math.min(40, parseInt(req.body?.count, 10) || 15));
+  const publish = req.body?.publish !== false;
+  runPipeline(req.params.id, { count, publish }).catch(e => console.error('pipeline error:', e.message));
+  res.status(202).json({ message: 'Started', job: jobs.get(req.params.id) });
+});
+
+// GET /api/textbooks/:id/prepare-status
+router.get('/:id/prepare-status', authenticate, authorize(...ADMIN_ROLES), (req, res) => {
+  res.json({ job: jobs.get(req.params.id) || { status: 'idle' } });
+});
+
+// ═══════════════ IN-APP READER (paged text, access-checked) ═══════════════════
+function paginate(text, size = 2800) {
+  const paras = String(text || '').replace(/\r/g, '').split(/\n+/).map(x => x.trim()).filter(Boolean);
+  const pages = []; let cur = [], len = 0;
+  for (let p of paras) {
+    while (p.length > size) {
+      let cut = p.lastIndexOf('. ', size);
+      cut = cut < size * 0.5 ? size : cut + 1;
+      if (cur.length) { pages.push(cur); cur = []; len = 0; }
+      pages.push([p.slice(0, cut).trim()]);
+      p = p.slice(cut).trim();
+    }
+    if (!p) continue;
+    if (len + p.length > size && cur.length) { pages.push(cur); cur = []; len = 0; }
+    cur.push(p); len += p.length;
+  }
+  if (cur.length) pages.push(cur);
+  return pages;
+}
+const pageCache = new Map();   // bookId -> pages (small LRU)
+async function getPages(db, tb) {
+  if (pageCache.has(tb.id)) { const v = pageCache.get(tb.id); pageCache.delete(tb.id); pageCache.set(tb.id, v); return v; }
+  let text = tb.extracted_text || '';
+  if (!text && tb.file_type === 'txt') { try { text = fs.readFileSync(path.join(UPLOAD_DIR, tb.file_path), 'utf8'); } catch { /* none */ } }
+  const pages = paginate(text);
+  pageCache.set(tb.id, pages);
+  while (pageCache.size > 6) pageCache.delete(pageCache.keys().next().value);
+  return pages;
+}
+
+// GET /api/textbooks/library/:id/read?page=N
+router.get('/library/:id/read', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    const tb = await loadBook(db, req.params.id);
+    if (!tb) return res.status(404).json({ error: 'Book not found' });
+    if (!(await canRead(db, req.user, tb))) return res.status(402).json({ code: 'EXAM_NOT_PURCHASED', error: 'Unlock this exam to read the book.' });
+    const pages = await getPages(db, tb);
+    if (!pages.length) return res.status(422).json({ error: 'This book has no readable text. Use "Open original file".' });
+    const n = Math.min(pages.length, Math.max(1, parseInt(req.query.page, 10) || 1));
+    res.json({ page: n, total_pages: pages.length, paragraphs: pages[n - 1] });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ═══════════════ STUDENT ACCESS: library, summaries, secure reading ═════════════
 
 // Can this user read this book? Books with no exam body are open to any signed-in
@@ -386,7 +520,8 @@ router.get('/library/:id', authenticate, async (req, res) => {
     const [qs] = await db.execute(
       "SELECT id, question_text, options, correct_answer, explanation, difficulty FROM textbook_questions WHERE textbook_id=? AND status='published' ORDER BY created_at, id", [tb.id]);
     res.json({
-      book: { id: tb.id, title: tb.title, author: tb.author, description: tb.description, file_type: tb.file_type, page_count: tb.page_count },
+      book: { id: tb.id, title: tb.title, author: tb.author, description: tb.description, file_type: tb.file_type, page_count: tb.page_count,
+              readable: !!tb.extracted_text || tb.file_type === 'txt' },
       summaries, chapters,
       questions: qs.map(q => ({ ...q, options: safeJSON(q.options) })),
     });

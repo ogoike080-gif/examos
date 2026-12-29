@@ -49,6 +49,7 @@ function BookView({ id, onBack, navigate }) {
   const [data, setData] = useState(null);
   const [locked, setLocked] = useState(null);
   const [tab, setTab] = useState('summary');
+  const [reading, setReading] = useState(false);
 
   useEffect(() => {
     textbookAPI.libraryBook(id).then(r => {
@@ -76,6 +77,7 @@ function BookView({ id, onBack, navigate }) {
     </div>
   );
   if (!data) return <div>{back}<p style={{ color: 'var(--text-muted)' }}>Loading…</p></div>;
+  if (reading) return <Reader id={id} title={data.book.title} onBack={() => setReading(false)} />;
 
   return (
     <div>{back}
@@ -83,9 +85,16 @@ function BookView({ id, onBack, navigate }) {
         <h2 style={{ fontSize: '1.15rem' }}>{data.book.title}</h2>
         {data.book.author && <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{data.book.author}</p>}
         {data.book.description && <p style={{ fontSize: 13, marginTop: 6 }}>{data.book.description}</p>}
-        <button onClick={() => read()} style={{ marginTop: 12, padding: '10px 18px', borderRadius: 'var(--r-lg)', border: 'none', background: 'var(--brand-light)', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
-          📖 Read the book
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+          <button onClick={() => (data.book.readable ? setReading(true) : read())} style={{ padding: '10px 18px', borderRadius: 'var(--r-lg)', border: 'none', background: 'var(--brand-light)', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
+            📖 Read the full book
+          </button>
+          {data.book.readable && (
+            <button onClick={() => read()} style={{ padding: '10px 14px', borderRadius: 'var(--r-lg)', border: '1px solid var(--border)', background: 'none', color: 'var(--text-secondary)', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
+              Open original file
+            </button>
+          )}
+        </div>
         <div style={{ display: 'flex', gap: 8, margin: '16px 0 12px', flexWrap: 'wrap' }}>
           <button style={tabS(tab === 'summary')} onClick={() => setTab('summary')}>📝 Summary</button>
           <button style={tabS(tab === 'questions')} onClick={() => setTab('questions')}>🧠 Practice ({data.questions.length})</button>
@@ -147,3 +156,66 @@ function Practice({ questions }) {
     </div>
   );
 }
+
+
+// In-app reader: the whole book as pages of text. Works the same on the website
+// and inside the Android app, remembers where the student stopped, and lets
+// them change the text size.
+function Reader({ id, title, onBack }) {
+  const storeKey = `studynavo-read-${id}`;
+  const [page, setPage] = useState(() => { try { return parseInt(localStorage.getItem(storeKey), 10) || 1; } catch { return 1; } });
+  const [size, setSize] = useState(() => { try { return parseInt(localStorage.getItem('studynavo-read-size'), 10) || 17; } catch { return 17; } });
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const [jump, setJump] = useState('');
+
+  useEffect(() => {
+    setErr('');
+    textbookAPI.readPage(id, page)
+      .then(r => { setData(r.data); if (r.data.page !== page) setPage(r.data.page); try { localStorage.setItem(storeKey, String(r.data.page)); } catch {} window.scrollTo?.({ top: 0 }); })
+      .catch(e => setErr(e.response?.data?.error || 'Could not load this page'));
+  }, [id, page]);
+
+  const changeSize = (d) => { const n = Math.max(13, Math.min(26, size + d)); setSize(n); try { localStorage.setItem('studynavo-read-size', String(n)); } catch {} };
+  const total = data?.total_pages || 0;
+  const nav = (
+    <div style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', margin: '12px 0' }}>
+      <button disabled={page <= 1} onClick={() => setPage(p => p - 1)} style={navBtn(page <= 1)}>← Previous</button>
+      <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Page {data?.page || page} of {total || '…'}</span>
+      <button disabled={!total || page >= total} onClick={() => setPage(p => p + 1)} style={navBtn(!total || page >= total)}>Next →</button>
+    </div>
+  );
+
+  return (
+    <div>
+      <button onClick={onBack} style={{ background: 'none', border: 'none', color: 'var(--brand-light)', fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 6 }}>← Back to {title}</button>
+      <div style={{ ...cardS }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <p style={{ fontWeight: 800 }}>{title}</p>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <button onClick={() => changeSize(-1)} style={navBtn(false)}>A−</button>
+            <button onClick={() => changeSize(1)} style={navBtn(false)}>A+</button>
+          </div>
+        </div>
+        {total > 0 && (
+          <div style={{ height: 4, background: 'var(--bg-raised)', borderRadius: 2, margin: '10px 0 0', overflow: 'hidden' }}>
+            <div style={{ width: `${Math.round(((data?.page || page) / total) * 100)}%`, height: '100%', background: 'var(--brand-light)' }} />
+          </div>
+        )}
+        {nav}
+        {err ? <p style={{ color: 'var(--danger)', fontSize: 14 }}>{err}</p>
+          : !data ? <p style={{ color: 'var(--text-muted)' }}>Loading…</p>
+          : <div style={{ fontSize: size, lineHeight: 1.75 }}>
+              {data.paragraphs.map((t, i) => <p key={i} style={{ marginBottom: '0.9em' }}>{t}</p>)}
+            </div>}
+        {nav}
+        <form onSubmit={e => { e.preventDefault(); const n = parseInt(jump, 10); if (n >= 1) { setPage(n); setJump(''); } }} style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
+          <input value={jump} onChange={e => setJump(e.target.value.replace(/\D/g, ''))} placeholder="Go to page…" inputMode="numeric"
+            style={{ width: 120, padding: '7px 10px', borderRadius: 'var(--r)', border: '1.5px solid var(--border-md)', background: 'var(--bg-raised)', color: 'var(--text-primary)', fontSize: 13 }} />
+          <button type="submit" style={navBtn(false)}>Go</button>
+        </form>
+      </div>
+    </div>
+  );
+}
+const navBtn = (disabled) => ({ padding: '8px 14px', borderRadius: 'var(--r-lg)', border: '1px solid var(--border)', background: 'var(--bg-raised)', color: disabled ? 'var(--text-muted)' : 'var(--text-primary)', fontWeight: 700, fontSize: 13, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 });
