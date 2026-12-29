@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { syllabusAPI } from '../../utils/api';
+import LibraryPanel from './LibraryPanel';
 
 const cardS = { background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: 'var(--r-xl)', padding: '18px', cursor: 'pointer', transition: 'border-color 0.15s' };
 
@@ -70,6 +71,8 @@ export default function ExamPrepDashboard() {
           </div>
         )}
       </div>
+
+      <LibraryPanel />
     </div>
   );
 }
