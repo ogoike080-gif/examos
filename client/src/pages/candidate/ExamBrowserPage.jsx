@@ -5,6 +5,7 @@ import { examAPI, proctorAPI } from '../../utils/api';
 import { useAuthStore, useExamStore, useSocketStore } from '../../store';
 import Calculator from './Calculator';
 import MathText from '../../components/MathText';
+import { useExamGuard } from '../../hooks/useExamGuard';
 
 const LETTERS = ['A','B','C','D','E'];
 
@@ -36,6 +37,7 @@ export default function ExamBrowserPage() {
   const [showCalc, setShowCalc] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [tabViolations, setTabViolations] = useState(0);
+  const [integrityMsg, setIntegrityMsg] = useState(null);
 
   const submittedRef = useRef(false);
   const saveIntervalRef = useRef(null);
@@ -49,19 +51,36 @@ export default function ExamBrowserPage() {
 
   useEffect(() => {
     loadExam();
-    document.addEventListener('visibilitychange', onVisibility);
-    document.addEventListener('contextmenu', e => e.preventDefault());
     return () => {
       stopTimer();
       clearInterval(saveIntervalRef.current);
       clearInterval(timeCheckRef.current);
-      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [examId]);
 
-  const onVisibility = useCallback(() => {
-    if (document.hidden) setTabViolations(v => v + 1);
+  // Anti-cheating: the guard reports; the server decides (warning, or exam voided with score 0).
+  const reportViolation = useCallback(async (type) => {
+    if (submittedRef.current) return;
+    const sid = useExamStore.getState().currentSession?.id;
+    if (!sid) return;
+    try {
+      const res = await examAPI.violation(sid, type);
+      const d = res.data || {};
+      if (d.action === 'voided') {
+        submittedRef.current = true;
+        stopTimer();
+        clearInterval(saveIntervalRef.current);
+        clearInterval(timeCheckRef.current);
+        setExamStatus('submitted');
+        setIntegrityMsg({ voided: true });
+        setTimeout(() => { reset(); navigate(`/exam/result/${sid}`); }, 4500);
+      } else if (d.action === 'warning') {
+        setTabViolations(d.strikes || 1);
+        setIntegrityMsg({ voided: false, left: Math.max(0, (d.max || 2) - (d.strikes || 1)) });
+      }
+    } catch { /* offline: the server still catches it on the next report */ }
   }, []);
+  useExamGuard(!loading && !loadError && examStatus === 'active', reportViolation);
 
   const loadExam = async () => {
     try {
@@ -474,6 +493,28 @@ export default function ExamBrowserPage() {
         </div>
       )}
 
+      {/* Integrity warning / zero-score notice */}
+      {integrityMsg && (
+        <div style={{ position:'fixed', inset:0, zIndex:400, background:'rgba(0,0,0,.82)', display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
+          <div style={{ background:'var(--bg-card, #fff)', borderRadius:20, padding:'26px 22px', maxWidth:380, textAlign:'center' }}>
+            <div style={{ fontSize:46 }}>{integrityMsg.voided ? '🚫' : '⚠️'}</div>
+            <h2 style={{ margin:'8px 0', color:'var(--danger)' }}>
+              {integrityMsg.voided ? 'Exam cancelled — score 0' : 'Warning: you left the exam'}
+            </h2>
+            <p style={{ fontSize:14, color:'var(--text-muted)', lineHeight:1.6 }}>
+              {integrityMsg.voided
+                ? 'Cheating was detected (leaving the exam screen, copying, screenshots or using other tools). This attempt has been flagged and scored zero.'
+                : `Switching apps, tabs or using other tools during an exam is not allowed. ${integrityMsg.left} more time and this exam is scored zero and flagged.`}
+            </p>
+            {!integrityMsg.voided && (
+              <button className="btn btn-primary" style={{ marginTop:14 }} onClick={() => setIntegrityMsg(null)}>
+                Return to exam
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Tab violation warning */}
       {tabViolations > 0 && (
         <div style={{
@@ -483,7 +524,7 @@ export default function ExamBrowserPage() {
           fontSize:12, fontWeight:700, color:'var(--danger)', zIndex:60,
           animation:'fadeIn 0.3s both', whiteSpace:'nowrap',
         }}>
-          ⚠ Tab switch detected ({tabViolations})
+          ⚠ Left exam screen ({tabViolations})
         </div>
       )}
 

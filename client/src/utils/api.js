@@ -27,6 +27,8 @@ export const examAPI = {
     axios.post(`${API}/exams/sessions/${sessionId}/submit`),
   checkTime: (sessionId) =>
     axios.post(`${API}/exams/sessions/${sessionId}/check-time`),
+  violation: (sessionId, type) =>
+    axios.post(`${API}/exams/sessions/${sessionId}/violation`, { type }),
   results: (sessionId) =>
     axios.get(`${API}/exams/sessions/${sessionId}/results`),
   review: (sessionId) =>
@@ -331,7 +333,7 @@ export const gamificationAPI = {
 // and cancelled sessions; for signed-in students it saves the result to their
 // profile and shows a small "+XP / new badge" toast.
 export function reportPracticeResult(result, config) {
-  if (!result || result.cancelled) return Promise.resolve(null);
+  if (!result || result.cancelled || result.flagged) return Promise.resolve(null);
   if (!axios.defaults.headers.common['Authorization']) return Promise.resolve(null);
   return gamificationAPI.recordPractice({
     subject: config?.subject, exam_type: config?.examType, mode: config?.mode,

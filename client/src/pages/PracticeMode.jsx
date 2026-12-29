@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
+import toast from 'react-hot-toast';
 import { ThemeToggle } from '../components/ThemeProvider';
 import Calculator from './candidate/Calculator';
 import MathText from '../components/MathText';
 import ExplanationBox from '../components/ExplanationBox';
 import { usePaystack, isRealEmail, payErrorMessage } from './candidate/PaystackPayment';
+import { useExamGuard } from '../hooks/useExamGuard';
 import { useAuthStore } from '../store';
 import { syllabusAPI, subjectAPI, reportPracticeResult } from '../utils/api';
 
@@ -708,6 +710,24 @@ function PracticeEngine({ config, onFinish }) {
     }, 0);
     onFinish({ questions, answers, score, total: objectiveQs.length, auto });
   }, [questions, answers, onFinish, freeTrial, showPaywall]);
+
+  // Exam mode only: same guard as the real exam page. Practice mode stays open.
+  // Severe actions void the attempt at once; leaving the screen is a warning, then zero.
+  const leaveStrikes = useRef(0);
+  const voidAttempt = useCallback(() => {
+    if (done) return;
+    clearInterval(timerRef.current);
+    setDone(true);
+    const objectiveQs = questions.filter(q => safeParseArray(q.options).length > 0);
+    toast.error('Exam cancelled — cheating detected. Score: 0', { duration: 6000 });
+    onFinish({ questions, answers: {}, score: 0, total: objectiveQs.length, auto: true, flagged: true });
+  }, [questions, done, onFinish]);
+  useExamGuard(config.mode === 'exam' && !loading && !done && !showPaywall, (type) => {
+    if (type !== 'left_exam') { voidAttempt(); return; }
+    leaveStrikes.current += 1;
+    if (leaveStrikes.current >= 2) voidAttempt();
+    else toast.error('⚠ Warning: you left the exam screen. Do it once more and your score is 0.', { duration: 6000 });
+  });
 
   if (loading) return (
     <div style={{ minHeight:'100dvh', display:'flex', alignItems:'center', justifyContent:'center', flexDirection:'column', gap:16 }}>

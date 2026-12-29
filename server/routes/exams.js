@@ -171,6 +171,74 @@ router.post('/sessions/:sessionId/submit', authenticate, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ══════════════════════════════════════════════════════════════
+// Exam integrity: copy / screenshot-key / dev-tools / leaving the exam screen.
+// The SERVER decides the penalty, so a student cannot undo it by editing the app.
+//   severe types  -> exam is voided at once (score 0, flagged)
+//   left_exam     -> 1st time is a warning, the EXAM_LEAVE_STRIKES-th time voids it
+//                    (set EXAM_LEAVE_STRIKES=1 in Railway to void on the very first exit)
+// ══════════════════════════════════════════════════════════════
+const SEVERE_VIOLATIONS = new Set(['copy_attempt', 'paste_attempt', 'screenshot_key', 'devtools', 'print_attempt']);
+const LEAVE_STRIKES = Math.max(1, parseInt(process.env.EXAM_LEAVE_STRIKES || '2', 10));
+let integrityReady = false;
+async function ensureIntegrity(db) {
+  if (integrityReady) return;
+  await db.execute(`CREATE TABLE IF NOT EXISTS exam_violations (
+    id VARCHAR(36) PRIMARY KEY,
+    session_id VARCHAR(36) NOT NULL,
+    candidate_id VARCHAR(36) NOT NULL,
+    type VARCHAR(40) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_ev_session (session_id)
+  )`);
+  for (const col of ['integrity_flag TINYINT DEFAULT 0', 'integrity_reason VARCHAR(80) NULL']) {
+    try { await db.execute(`ALTER TABLE exam_sessions ADD COLUMN ${col}`); }
+    catch (e) { if (e.errno !== 1060) throw e; }          // 1060 = column already exists
+  }
+  integrityReady = true;
+}
+
+// POST /api/exams/sessions/:sessionId/violation
+router.post('/sessions/:sessionId/violation', authenticate, async (req, res) => {
+  try {
+    const db = getDB();
+    await ensureIntegrity(db);
+    const type = String(req.body?.type || '').slice(0, 40);
+    if (!SEVERE_VIOLATIONS.has(type) && type !== 'left_exam') return res.status(400).json({ error: 'Unknown violation type' });
+
+    const [sessions] = await db.execute(
+      `SELECT es.*, e.duration_minutes FROM exam_sessions es
+       JOIN exams e ON es.exam_id=e.id WHERE es.id=? AND es.candidate_id=?`,
+      [req.params.sessionId, req.user.id]
+    );
+    const session = sessions[0];
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    if (session.status === 'submitted') return res.json({ action: 'ignored' });
+
+    await db.execute('INSERT INTO exam_violations (id, session_id, candidate_id, type) VALUES (?,?,?,?)',
+      [uuidv4(), session.id, req.user.id, type]);
+
+    let strikes = 0, voided = SEVERE_VIOLATIONS.has(type);
+    if (!voided) {
+      const [[row]] = await db.execute("SELECT COUNT(*) AS n FROM exam_violations WHERE session_id=? AND type='left_exam'", [session.id]);
+      strikes = Number(row.n) || 0;
+      voided = strikes >= LEAVE_STRIKES;
+    }
+    if (!voided) return res.json({ action: 'warning', strikes, max: LEAVE_STRIKES });
+
+    await autoSubmitSession(db, session);
+    await db.execute(
+      "UPDATE exam_sessions SET score=0, percentage=0, integrity_flag=1, integrity_reason=? WHERE id=?",
+      [type, session.id]
+    );
+    console.warn('EXAM VOIDED for cheating:', session.id, type);
+    res.json({ action: 'voided', reason: type });
+  } catch (err) {
+    console.error('violation error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // POST /api/exams/sessions/:sessionId/check-time
 router.post('/sessions/:sessionId/check-time', authenticate, async (req, res) => {
   try {
