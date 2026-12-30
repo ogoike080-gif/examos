@@ -216,6 +216,25 @@ export default function LandingPage() {
         </div>
       </section>
 
+      {/* ── EXPLAINER VIDEO ── */}
+      <section style={{ padding:'56px 20px', textAlign:'center', position:'relative', zIndex:2 }}>
+        <h2 style={{ fontSize:'clamp(24px,5vw,38px)', fontWeight:800, marginBottom:8 }}>See how StudyNavo works</h2>
+        <p style={{ color:'var(--text-muted)', marginBottom:22, fontSize:15 }}>A quick 80-second tour. Tap play to watch.</p>
+        <div style={{ maxWidth:900, margin:'0 auto', borderRadius:18, overflow:'hidden', border:'1px solid var(--border-md, rgba(255,255,255,.15))', boxShadow:'0 20px 60px rgba(0,0,0,.45)', background:'#05060f' }}>
+          <video
+            controls
+            playsInline
+            preload="none"
+            poster="/explainer-poster.jpg"
+            style={{ width:'100%', display:'block', aspectRatio:'16 / 9' }}
+          >
+            <source src="/StudyNavo-explainer.mp4" type="video/mp4" />
+            Your browser can't play this video.
+          </video>
+        </div>
+      </section>
+
+
       {/* ── SUBJECTS ── */}
       <section style={{ padding:'80px 24px', background:'var(--bg-surface)' }}>
         <div style={{ maxWidth:1100, margin:'0 auto' }}>
